@@ -671,6 +671,8 @@ const MESSAGE_VIRTUAL_MEASUREMENT_MAX_RERENDERS=12;
 let _messageVirtualMeasurementSeenKeys=[];
 let _messageRenderWindowSid=null;
 let _messageRenderWindowSize=MESSAGE_RENDER_WINDOW_DEFAULT;
+let _messagePageStart=-1; // -1 follows latest; otherwise a visible-row page, never a data truncation.
+let _messagePageNavigationGeneration=0;
 let _messageVirtualHeightCache=[];
 let _messageVirtualHeightCacheEntries=[];
 let _messageVirtualHeightCacheLen=0;
@@ -764,6 +766,8 @@ function _clearMessageVirtualHeightCache(){
 function _resetMessageRenderWindow(sid){
   _messageRenderWindowSid=sid||null;
   _messageRenderWindowSize=MESSAGE_RENDER_WINDOW_DEFAULT;
+  _messagePageStart=-1;
+  _messagePageNavigationGeneration++;
   _cancelMessageVirtualizedRender();
   _clearRenderCache();
   clearVisibleMessageRowCache();
@@ -1143,14 +1147,15 @@ function _messageVirtualRoleForEntry(entry){
 function _currentMessageVirtualWindow(visWithIdx, keepTailCount){
   _syncMessageVirtualHeightCache(visWithIdx);
   const container=$('messages');
-  // #4325 opt-out: when the user disables transcript virtualization, always
-  // render the full transcript (no windowing). Mirrors the <=threshold path so
-  // every downstream consumer (render, anchor, prepend-delta) treats it as a
-  // plain non-virtualized list.
+  // Stable paged display is independent of the experimental virtual scroller.
+  // Keep full client data/action indices; bound only the mounted transcript.
   if(typeof window!=='undefined' && window._virtualizeTranscript===false){
     const total=visWithIdx.length;
-    const tailStart=Math.max(0, total-Math.max(0, Number(keepTailCount)||0));
-    return {virtualized:false,start:0,end:total,topPad:0,bottomPad:0,total,tailStart};
+    const baseBudget=typeof MESSAGE_RENDER_WINDOW_DEFAULT==='number'?MESSAGE_RENDER_WINDOW_DEFAULT:50;
+    const budget=window.matchMedia&&window.matchMedia('(max-width:900px)').matches?12:baseBudget;
+    const selected=typeof _messagePageStart==='number'?_messagePageStart:-1;
+    const start=selected<0?Math.max(0,total-budget):Math.min(Math.max(0,selected),Math.max(0,total-budget));
+    return {virtualized:false,paged:true,start,end:Math.min(total,start+budget),topPad:0,bottomPad:0,total,tailStart:total};
   }
   return _messageVirtualWindow({
     total:visWithIdx.length,
@@ -2151,6 +2156,72 @@ function _stampMediaSnapshots(html, snaps){
   });
   return out;
 }
+// Bounded transcript pages: presentation-only indices; never slice S.messages.
+function _selectMessagePageForRawIdx(rawIdx){
+  if(window._virtualizeTranscript!==false) return false;
+  const rows=_getVisibleMessagesWithIdx();
+  const idx=rows.findIndex(entry=>entry.rawIdx===rawIdx);
+  if(idx<0) return false;
+  _messagePageNavigationGeneration++;
+  const budget=window.matchMedia&&window.matchMedia('(max-width:900px)').matches?12:MESSAGE_RENDER_WINDOW_DEFAULT;
+  _messagePageStart=Math.floor(idx/budget)*budget;
+  // Explicit history navigation owns the viewport, even when invoked by outline.
+  if(typeof _cancelBottomSettle==='function') _cancelBottomSettle();
+  if(typeof _scrollPinned!=='undefined') _scrollPinned=false;
+  if(typeof _messageUserUnpinned!=='undefined') _messageUserUnpinned=true;
+  return true;
+}
+async function _navigateMessagePage(direction){
+  if(window._virtualizeTranscript!==false) return;
+  const sid=S.session&&S.session.session_id;
+  if(!sid) return;
+  const navigation=++_messagePageNavigationGeneration;
+  if(typeof _cancelBottomSettle==='function') _cancelBottomSettle();
+  if(typeof _cancelMessageJumpScroll==='function') _cancelMessageJumpScroll();
+  if(direction!==Infinity){_scrollPinned=false;_messageUserUnpinned=true;}
+  let rows=_getVisibleMessagesWithIdx();
+  let page=_currentMessageVirtualWindow(rows,0);
+  const budget=window.matchMedia&&window.matchMedia('(max-width:900px)').matches?12:MESSAGE_RENDER_WINDOW_DEFAULT;
+  if(direction<0&&page.start===0){
+    if(typeof _loadOlderMessages==='function') await _loadOlderMessages();
+    if(!S.session||S.session.session_id!==sid||navigation!==_messagePageNavigationGeneration) return;
+    _messagePageStart=0;
+  }else if(direction<0){
+    _messagePageStart=Math.max(0,page.start-budget);
+  }else if(direction===Infinity){
+    _messagePageStart=-1;
+  }else{
+    _messagePageStart=page.end>=rows.length-budget?-1:page.end;
+  }
+  _messageVirtualWindowKey='';
+  _messageUserUnpinned=direction!==Infinity;
+  _scrollPinned=direction===Infinity;
+  renderMessages({preserveScroll:true});
+  const pane=$('messages');
+  if(pane){_programmaticScroll=true;_programmaticScrollSetAt=performance.now();pane.scrollTop=direction===Infinity?pane.scrollHeight:0;_deferClearProgrammaticScroll();}
+}
+function _appendMessagePageNavigation(inner,page){
+  if(!page.paged||page.end>=page.total) return;
+  const nav=document.createElement('div');
+  nav.className='message-page-navigation';
+  nav.style.cssText='display:flex;gap:8px;flex-wrap:wrap;justify-content:center;padding:12px';
+  const label=document.createElement('span');
+  label.textContent=`${page.start+1}–${page.end} / ${page.total} loaded`;
+  nav.appendChild(label);
+  for(const [key,text,step] of [['message_page_newer','Newer messages',1],['message_page_latest','Latest',Infinity]]){
+    const button=document.createElement('button');
+    button.type='button';button.className='load-older-indicator';
+    button.dataset.messagePage=String(step);
+    button.textContent=typeof t==='function'?(t(key)||text):text;
+    nav.appendChild(button);
+  }
+  inner.appendChild(nav);
+}
+// Delegation survives transcript HTML cache restores and live DOM snapshots.
+if(typeof document!=='undefined') document.addEventListener('click',event=>{
+  const button=event.target.closest&&event.target.closest('[data-message-page]');
+  if(button) _navigateMessagePage(Number(button.dataset.messagePage));
+});
 function _currentMessageRenderWindowSize(){
   return Math.max(
     MESSAGE_RENDER_WINDOW_DEFAULT,
@@ -2170,6 +2241,7 @@ function _wireMessageWindowLoadEarlierButton(){
   const indicator=$('loadOlderIndicator');
   if(!indicator) return;
   indicator.onclick=()=>{
+    if(window._virtualizeTranscript===false){_navigateMessagePage(-1);return;}
     if(typeof _loadOlderMessages==='function') _loadOlderMessages();
   };
 }
@@ -2185,6 +2257,7 @@ function _updateSessionStartJumpButton(){
   const btn=$('jumpToSessionStartBtn');
   const container=$('messages');
   if(!btn||!container) return;
+  btn.disabled=!!(window._virtualizeTranscript===false&&(S.busy||S.activeStreamId));
   if(!_isSessionJumpButtonsEnabled()){
     btn.style.display='none';
     return;
@@ -2198,6 +2271,11 @@ function _updateSessionStartJumpButton(){
 async function jumpToSessionStart(){
   const container=$('messages');
   if(!container||!S.session) return;
+  // The persisted full-load path excludes live parser state; do not pretend
+  // a nonvirtualized scheduler can mount a history page during streaming.
+  if(typeof window!=='undefined'&&window._virtualizeTranscript===false&&(S.busy||S.activeStreamId)) return;
+  const startSid=S.session.session_id;
+  const startNavigation=typeof _messagePageNavigationGeneration==='number'?++_messagePageNavigationGeneration:null;
   _scrollPinned=false;
   _messageUserUnpinned=true;
   _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
@@ -2208,7 +2286,9 @@ async function jumpToSessionStart(){
     if(!(S.busy||S.activeStreamId)){
       if(typeof _ensureAllMessagesLoaded==='function') await _ensureAllMessagesLoaded();
     }
+    if(!S.session||S.session.session_id!==startSid||(startNavigation!==null&&startNavigation!==_messagePageNavigationGeneration)) return;
     _messageRenderWindowSize=Math.max(_currentMessageRenderWindowSize(),_messageRenderableMessageCount());
+    if(window._virtualizeTranscript===false) _messagePageStart=0;
     container.scrollTop=0;
     _messageVirtualWindowKey='';
     // During streaming, skip renderMessages — it rebuilds the DOM but tool card
@@ -2331,6 +2411,7 @@ async function jumpToTurnQuestion(questionRawIdx, assistantRawIdx, opts){
   const visWithIdx=_getVisibleMessagesWithIdx();
   const visibleIdx=_messageVisibleIndexForRawIdx(questionRawIdx, visWithIdx);
   if(visibleIdx>=0){
+    if(typeof _selectMessagePageForRawIdx==='function') _selectMessagePageForRawIdx(questionRawIdx);
     _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
     const virtualTarget=clampTargetScrollTop(_messageVirtualScrollTopForVisibleIdx(visWithIdx, visibleIdx, container));
     container.scrollTop=virtualTarget;
@@ -10429,6 +10510,11 @@ function scrollIfPinned(){
   _settleMessageScrollToBottom(false);
 }
 function scrollToBottom(){
+  if(typeof _messagePageNavigationGeneration==='number') _messagePageNavigationGeneration++;
+  if(typeof _messagePageStart==='number'&&_messagePageStart>=0&&window._virtualizeTranscript===false){
+    _messagePageStart=-1;
+    renderMessages({preserveScroll:true});
+  }
   // An explicit scroll-to-bottom (End button, or any definitive pin-to-bottom)
   // supersedes a pending jump-to-question reconciliation: cancel the active jump
   // owner first so its deferred _finishMessageJumpScroll() can't restore the
@@ -10778,6 +10864,12 @@ function _stripVisibleAssistantEchoFromThinking(thinkingText, ...visibleTexts){
   const thinkingNorm=_normalizeThinkingEchoCompare(clean);
   if(!thinkingNorm) return '';
   for(const visibleText of visibleTexts){
+    // Render-owned turn indexes are already normalized. Keep string callers
+    // (including live updates) on the original whitespace comparison path.
+    if(visibleText instanceof Set){
+      if(visibleText.has(thinkingNorm)) return '';
+      continue;
+    }
     const visibleNorm=_normalizeThinkingEchoCompare(visibleText);
     if(visibleNorm&&visibleNorm===thinkingNorm) return '';
   }
@@ -16325,7 +16417,12 @@ function _assistantTurnVisibleContentMap(visWithIdx, turnBoundaryByRawIdx){
   let visibleTexts=[];
   let runTurnId;
   const flush=()=>{
-    for(const idx of runIdxs) out.set(idx, visibleTexts.slice());
+    // One immutable-by-convention list/index per turn, owned by this render.
+    // Copying and normalizing the complete list for each message is quadratic
+    // on long uninterrupted assistant runs. Never cache across renders.
+    visibleTexts._thinkingEchoNorms=new Set(visibleTexts.map(_normalizeThinkingEchoCompare).filter(Boolean));
+    visibleTexts._thinkingEchoTexts=new Set(visibleTexts);
+    for(const idx of runIdxs) out.set(idx, visibleTexts);
     runIdxs=[];
     visibleTexts=[];
   };
@@ -16353,6 +16450,14 @@ function _assistantTurnVisibleContentMap(visWithIdx, turnBoundaryByRawIdx){
 function _worklogReasoningTextFromMessage(m, rawIdx, toolCallAssistantIdxs, visibleContent, turnFinalVisibleContent, turnVisibleContents){
   const thinkingText=_assistantReasoningPayloadText(m);
   const visibleTexts=Array.isArray(turnVisibleContents)?turnVisibleContents:[];
+  if(visibleTexts._thinkingEchoNorms instanceof Set){
+    const known=visibleTexts._thinkingEchoTexts;
+    // The final answer can be large; do not normalize it again for every row.
+    return _stripVisibleAssistantEchoFromThinking(thinkingText,
+      known&&known.has(visibleContent)?'':visibleContent,
+      known&&known.has(turnFinalVisibleContent)?'':turnFinalVisibleContent,
+      visibleTexts._thinkingEchoNorms);
+  }
   return _stripVisibleAssistantEchoFromThinking(thinkingText, visibleContent, turnFinalVisibleContent, ...visibleTexts);
 }
 // A delegated subagent's whole task is one turn; split its worklog at each interim text.
@@ -16580,6 +16685,8 @@ function _setWorklogDetailDisclosureOpen(el, open){
       ? el
       : (el.closest&&el.closest('.transparent-event-row[data-transparent-detail-deferred="1"]'));
     if(drow&&typeof _materializeTransparentToolDetail==='function') _materializeTransparentToolDetail(drow);
+    const toolRow=el.closest&&el.closest('.tool-card-row[data-tool-detail-source]');
+    if(toolRow&&typeof _hydrateToolCardDetail==='function') _hydrateToolCardDetail(toolRow);
   }
   el.classList.toggle('open', !!open);
   if(el.matches&&el.matches('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group')){
@@ -16909,7 +17016,16 @@ function _copyEventToClipboard(row,control){
   let text='';
   let label='event';
   if(type==='tool'){
-    const tc=row._tcData||{};
+    let tc=row._tcData;
+    // Cached collapsed rows have neither JS properties nor detail DOM. Read
+    // their source for copy only; do not expand or bypass arg redaction below.
+    if(!tc){
+      try{
+        const source=JSON.parse(row.getAttribute('data-tool-detail-source')||'null');
+        if(source&&typeof source==='object'&&!Array.isArray(source)) tc=source;
+      }catch(_){ /* Keep the existing visible-DOM fallback for legacy rows. */ }
+    }
+    tc=tc||{};
     const fallbackName=row.getAttribute('data-event-name')||row.getAttribute('data-tool-name')||'tool';
     label=`tool ${tc.name||fallbackName}`;
     const parts=[`tool: ${tc.name||fallbackName}`];
@@ -17053,6 +17169,8 @@ function _setTransparentCardOpen(card, open){
     _materializeTransparentToolDetail(row);
   }
   const wasOpen=!!(card.classList&&card.classList.contains('open'));
+  const toolRow=card.closest&&card.closest('.tool-card-row[data-tool-detail-source]');
+  if(expanded&&toolRow&&typeof _hydrateToolCardDetail==='function') _hydrateToolCardDetail(toolRow);
   card.classList.toggle('open',expanded);
   // Arm follow-state settling only on a real closed→open transition. The
   // rehydrate path re-applies the current open state on every refresh; arming
@@ -17089,6 +17207,9 @@ function _materializeTransparentToolDetail(row){
   const card=row.querySelector('.tool-card');
   if(!card){ row.removeAttribute('data-transparent-detail-deferred'); return false; }
   let tc=row._deferredToolCall;
+  if(!tc&&row.getAttribute('data-tool-detail-source')){
+    try{ tc=JSON.parse(row.getAttribute('data-tool-detail-source')); }catch(_){ /* scene fallback below */ }
+  }
   if(!tc){
     tc=_transparentToolCallFromRowDataset(row);
   }
@@ -17104,7 +17225,7 @@ function _materializeTransparentToolDetail(row){
     // `.tool-card-detail` to stay byte-identical to the eager path.
     let sourceDetail=null;
     try{
-      const rebuilt=buildToolCard(tc);
+      const rebuilt=buildToolCard(tc,{eagerDetail:true});
       sourceDetail=rebuilt&&rebuilt.querySelector('.tool-card-detail');
     }catch(_){ sourceDetail=null; }
     if(sourceDetail){
@@ -17129,6 +17250,7 @@ function _materializeTransparentToolDetail(row){
       requestAnimationFrame(()=>{ try{ _postProcessWithAnchorSuppression(card); }catch(_){ } });
     }
   }
+  row.removeAttribute('data-tool-detail-source');
   return true;
 }
 // Recover a tool call for a deferred row whose _deferredToolCall JS property was
@@ -17392,6 +17514,9 @@ function _decorateTransparentEventRow(row, opts){
           progress.style.setProperty('--transparent-progress-percent','60%');
         }
       }
+      // Completed live rows keep the same eager detail/mode lifecycle as
+      // running rows; only collapsed historical rows retain a lazy source.
+      if(opts.live===true&&row.getAttribute('data-tool-detail-source')&&typeof _hydrateToolCardDetail==='function') _hydrateToolCardDetail(row);
       let detail=row.querySelector('.tool-card-detail');
       // #5966: on a SETTLED, COLLAPSED tool row, defer the heavy `.tool-card-detail`
       // body (full tool input/output HTML + Prism/KaTeX/Mermaid post-processing)
@@ -20567,9 +20692,14 @@ function _parseHandoffSummaryPayload(content){
     return null;
   }
 }
+let _handoffPayloadMemo=new WeakMap();
 function _handoffSummaryStateFromMessage(m){
   if(!m||m.role!=='tool') return null;
-  const payload = _parseHandoffSummaryPayload(m.content);
+  // Cache immutable input only; never retain parsed unrelated tool payloads.
+  const memo=typeof _handoffPayloadMemo!=='undefined'&&typeof m.content==='string'?_handoffPayloadMemo:null;
+  const previous=memo&&memo.get(m);
+  const payload=previous&&previous.content===m.content?previous.payload:_parseHandoffSummaryPayload(m.content);
+  if(memo&&(!previous||previous.content!==m.content)) memo.set(m,{content:m.content,payload});
   if(!payload) return null;
   if(String(payload.session_id||'') && S.session && String(m.session_id||'') && String(payload.session_id)!==String(S.session.session_id||'')) {
     return null;
@@ -20734,15 +20864,24 @@ function _loadedCompactionMarkerRawIdxs(messages){
 // no loaded marker and therefore renders as its own settled card. That card is
 // the newest compaction the user can see, so it owns the preserved task cards
 // and no marker card may attach them again.
-function _selectCompactionCardPlacements(markerRawIdxs,firstRenderedRawIdx,currentSummaryFallback=false){
+function _timelineEntryInMessagePage(rawIdx,page,rows){
+  if(!page||!page.paged) return true;
+  const first=rows[page.start]?.rawIdx;
+  const after=rows[page.end]?.rawIdx;
+  return Number.isFinite(first)&&rawIdx>=first&&(!Number.isFinite(after)||rawIdx<after);
+}
+function _selectCompactionCardPlacements(markerRawIdxs,firstRenderedRawIdx,currentSummaryFallback=false,lastPageRawIdx=null){
   const preWindowMarkers=[];
   const inlineMarkers=[];
   const boundary=Number.isFinite(firstRenderedRawIdx)?firstRenderedRawIdx:-1;
   for(const value of Array.isArray(markerRawIdxs)?markerRawIdxs:[]){
     const rawIdx=Number(value);
     if(!Number.isInteger(rawIdx)||rawIdx<0) continue;
-    if(rawIdx<boundary) preWindowMarkers.push(rawIdx);
-    else inlineMarkers.push(rawIdx);
+    if(lastPageRawIdx!==null&&rawIdx>lastPageRawIdx) continue;
+    if(rawIdx<boundary){
+      if(lastPageRawIdx!==null) preWindowMarkers.length=0;
+      preWindowMarkers.push(rawIdx);
+    }else inlineMarkers.push(rawIdx);
   }
   const taskOwner=currentSummaryFallback
     ?{kind:'current-summary',rawIdx:-1}
@@ -21288,6 +21427,16 @@ function _cliLooksLikePatchDiff(text){
   return false;
 }
 
+let _toolResultSnippetMemo=new WeakMap();
+function _messageToolResultSnippet(message){
+  const raw=message.content;
+  const memo=typeof _toolResultSnippetMemo!=='undefined'&&typeof raw==='string'?_toolResultSnippetMemo:null;
+  const previous=memo&&memo.get(message);
+  if(previous&&previous.raw===raw) return previous.snippet;
+  const snippet=_cliToolResultSnippet(raw);
+  if(memo) memo.set(message,{raw,snippet});
+  return snippet;
+}
 function _cliToolResultSnippet(raw){
   const fullText=_cliToolResultText(raw);
   if(_cliLooksLikePatchDiff(fullText)) return _clipCliToolSnippet(fullText);
@@ -22576,7 +22725,8 @@ function renderMessages(options){
   // Also skip cache for transient transcript cards such as /compress and
   // cross-channel handoff summaries; otherwise the cached transcript returns
   // before those cards can be inserted.
-  if(sid&&sid!==_sessionHtmlCacheSid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi){
+  const canCacheTranscriptHtml=!(virtualWindow.paged&&msgCount>100);
+  if(canCacheTranscriptHtml&&sid&&sid!==_sessionHtmlCacheSid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi){
     const renderSignature=_messageRenderCacheSignature();
     cachedRenderSignature=renderSignature;
     const cached=_sessionHtmlCache.get(sid);
@@ -22738,6 +22888,7 @@ function renderMessages(options){
   // than the virtual window are pinned above the rendered rows in transcript
   // order; markers inside the window stay inline.
   const firstRenderedRawIdx=renderVisWithIdx.length?renderVisWithIdx[0].rawIdx:Infinity;
+  const lastRenderedRawIdx=renderVisWithIdx.length?renderVisWithIdx[renderVisWithIdx.length-1].rawIdx:-1;
   const loadedCompactionRawIdxs=(!compressionState)?_loadedCompactionMarkerRawIdxs(S.messages):[];
   // A loaded marker that matches the current summary already renders as its
   // own card. When none matches (referenceMessageRawIdx<0) the current summary
@@ -22745,7 +22896,8 @@ function renderMessages(options){
   // so the settled fallback is decided here, before any card node is built,
   // and takes part in the single preserved-task owner selection.
   const showCurrentSummaryFallback=!!(!compressionState && referenceMessageRawIdx<0 && _shouldShowSettledCompressionReference(referenceText) && (sessionCompressionAnchor!==null || sessionCompressionAnchorKey || sessionCompressionSummary));
-  const compactionPlacements=_selectCompactionCardPlacements(loadedCompactionRawIdxs,firstRenderedRawIdx,showCurrentSummaryFallback);
+  const pageLastRawIdx=virtualWindow.paged?(visWithIdx[virtualWindow.end]?.rawIdx??S.messages.length)-1:null;
+  const compactionPlacements=_selectCompactionCardPlacements(loadedCompactionRawIdxs,firstRenderedRawIdx,showCurrentSummaryFallback,pageLastRawIdx);
   const referenceNodeOwnsTasks=!!(showCurrentSummaryFallback
     && compactionPlacements.taskOwner
     && compactionPlacements.taskOwner.kind==='current-summary'
@@ -22811,7 +22963,7 @@ function renderMessages(options){
   if(virtualWindow.virtualized&&virtualWindow.topPad>0){
     inner.appendChild(_messageVirtualSpacer(virtualWindow.topPad,'before'));
   }
-  if(hasServerOlder){
+  if(hasServerOlder || (virtualWindow.paged&&virtualWindow.start>0)){
     const indicator=document.createElement('button');
     indicator.type='button';
     indicator.id='loadOlderIndicator';
@@ -23517,6 +23669,7 @@ function renderMessages(options){
   for(const entry of handoffSummaryStates){
     if(!entry||!entry.state) continue;
     if(entry.rawIdx<firstRenderedRawIdx) continue;
+    if(typeof _timelineEntryInMessagePage==='function'&&!_timelineEntryInMessagePage(entry.rawIdx,virtualWindow,visWithIdx)) continue;
     _insertCompressionLikeNodeByRawIdx(_handoffCardsNode(entry.state), entry.rawIdx);
   }
   renderCompressionUi();
@@ -23568,7 +23721,7 @@ function renderMessages(options){
       // OpenAI / Hermes CLI format: role=tool with tool_call_id
       if(m.role==='tool'){
         const tid=m.tool_call_id||m.tool_use_id||'';
-        if(tid) resultsByTid[tid]=_cliToolResultSnippet(m.content);
+        if(tid) resultsByTid[tid]=typeof _messageToolResultSnippet==='function'?_messageToolResultSnippet(m):_cliToolResultSnippet(m.content);
         return;
       }
       // Anthropic format: tool_result blocks inside a user message content array
@@ -23781,7 +23934,8 @@ function renderMessages(options){
       if(tid&&transparentOrderedToolIds.has(tid)) continue;
       const aIdx=tc.assistant_msg_idx!==undefined?parseInt(tc.assistant_msg_idx):-1;
       if(anchorOwnedAssistantRawIdxs.has(aIdx)) continue;
-      if(virtualWindow.virtualized&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
+      if(virtualWindow.paged&&aIdx>=0&&(aIdx<firstRenderedRawIdx||aIdx>lastRenderedRawIdx)) continue;
+      if((virtualWindow.virtualized||virtualWindow.paged)&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
       const segmentSeq=normalizeToken(tc.activitySegmentSeq);
       const burstId=normalizeToken(tc.activityBurstId);
       const burstResolvable=burstId&&knownBurstIds.has(burstId);
@@ -23792,7 +23946,8 @@ function renderMessages(options){
     }
     for(const aIdx of assistantThinking.keys()){
       if(anchorOwnedAssistantRawIdxs.has(aIdx)) continue;
-      if(virtualWindow.virtualized&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
+      if(virtualWindow.paged&&aIdx>=0&&(aIdx<firstRenderedRawIdx||aIdx>lastRenderedRawIdx)) continue;
+      if((virtualWindow.virtualized||virtualWindow.paged)&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
       const seg=assistantSegments.get(aIdx);
       const segmentSeq=seg&&seg.getAttribute('data-live-segment-seq')||'';
       const burstId=seg&&seg.getAttribute('data-activity-burst-id')||'';
@@ -23803,7 +23958,7 @@ function renderMessages(options){
     for(const [aIdx,seg] of assistantSegments){
       if(anchorOwnedAssistantRawIdxs.has(aIdx)) continue;
       if(!seg||!seg.classList||!seg.classList.contains('assistant-segment-worklog-source')) continue;
-      if(virtualWindow.virtualized&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
+      if((virtualWindow.virtualized||virtualWindow.paged)&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;
       if(!_worklogReasonHtmlFromAnchor(seg)) continue;
       const segmentSeq=seg&&seg.getAttribute('data-live-segment-seq')||'';
       const burstId=seg&&seg.getAttribute('data-activity-burst-id')||'';
@@ -24355,8 +24510,9 @@ function renderMessages(options){
   if(typeof _syncExtensionMessageActionSlots==='function') _syncExtensionMessageActionSlots(inner);
   // Snapshot only when this render can be cached (same gate as the .set below): mid-stream
   // and transient-card renders must not pay a whole-transcript serialization they discard.
+  if(typeof _appendMessagePageNavigation==='function') _appendMessagePageNavigation(inner,virtualWindow);
   let cacheHtml='';
-  if(sid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi){ cacheHtml=inner.innerHTML; }
+  if(canCacheTranscriptHtml&&sid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi){ cacheHtml=inner.innerHTML; }
   // Synchronously highlight code blocks, initialize structured tree views, and attach
   // copy buttons BEFORE the frame is painted so virtualized transcripts do not paint
   // unhighlighted raw text for one frame when scrolled into view (#7752).
@@ -24389,7 +24545,7 @@ function renderMessages(options){
   // guard keeps standalone renderMessages() test harnesses (which don't define
   // the helper) working — absent helper == not armed == cache normally.
   const _keepOpenArmed=(typeof _isKeepSettledWorklogOpenArmed==='function')&&_isKeepSettledWorklogOpenArmed();
-  if(sid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi&&!_keepOpenArmed){
+  if(canCacheTranscriptHtml&&sid&&!INFLIGHT[sid]&&!hasTransientTranscriptUi&&!_keepOpenArmed){
     const _html=cacheHtml;
     // Only cache sessions with <300KB rendered HTML; evict oldest beyond 8 sessions.
     if(_html&&_html.length<300_000){
@@ -24976,8 +25132,12 @@ function buildToolCard(tc){
   const hasRawDetail=!!(tc.snippet)||(tc.args&&Object.keys(tc.args).length>0);
   const allowsDetail=typeof _toolCardAllowsDetail==='function'?_toolCardAllowsDetail(toolKind,tc):true;
   const hasDetail=hasRawDetail&&allowsDetail;
+  const detailOptions=arguments[1]||{};
+  // Fall back to the canonical eager path in partial/embed renderers that do
+  // not install the reusable hydration handler.
+  const deferDetail=hasDetail&&tc.done!==false&&!detailOptions.eagerDetail&&typeof _installLazyDetailDelegates==='function';
   let displaySnippet='';
-  if(tc.snippet){
+  if(!deferDetail&&tc.snippet){
     const s=tc.snippet;
     if(s.length<=800){displaySnippet=s;}
     else{
@@ -25002,10 +25162,10 @@ function buildToolCard(tc){
   const argPreview=_formatToolArgPreview(tc&&tc.args);
   if(toolKind==='shell'||previewText===argPreview||previewText==='Completed'||previewText==='Running'||previewText==='Failed') previewText='';
   if(isSubagent) previewText=previewText.replace(/^(?:\u{1F500}|↳)\s*/u,'');
-  const detailLeadText=hasDetail&&typeof _toolDetailLeadText==='function'?_toolDetailLeadText(toolKind,tc):'';
+  const detailLeadText=hasDetail&&!deferDetail&&typeof _toolDetailLeadText==='function'?_toolDetailLeadText(toolKind,tc):'';
   const detailLeadLabel=typeof _toolDetailLeadLabel==='function'?_toolDetailLeadLabel(toolKind):(toolKind==='shell'?'Shell':'Input');
   const detailLead=detailLeadText?`<div class="tool-card-detail-lead"><div class="tool-card-detail-lead-label">${esc(detailLeadLabel)}</div><pre>${esc(detailLeadText)}</pre></div>`:'';
-  const argsEntries=tc.args&&Object.keys(tc.args).length?Object.entries(tc.args):[];
+  const argsEntries=!deferDetail&&tc.args&&Object.keys(tc.args).length?Object.entries(tc.args):[];
   const visibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;
   row.innerHTML=`
     <div class="${cardClass}">
@@ -25016,7 +25176,7 @@ function buildToolCard(tc){
         <span class="tool-card-preview">${esc(previewText)}</span>
         ${hasDetail?`<span class="tool-card-toggle">${li('chevron-right',12)}</span>`:''}
       </div>
-      ${hasDetail?`<div class="tool-card-detail">
+      ${hasDetail&&!deferDetail?`<div class="tool-card-detail">
         ${detailLead}
         ${visibleArgs.length?`<div class="tool-card-args">${
           visibleArgs.map(([k,v])=>{
@@ -25032,6 +25192,12 @@ function buildToolCard(tc){
       </div>`:''}
     </div>`;
   row._tcData = tc;
+  if(deferDetail){
+    // Keep only the source, not a hidden/discarded detail DOM. The serialized
+    // fallback survives HTML-cache clones without an unbounded global stash.
+    row.setAttribute('data-tool-detail-source',JSON.stringify(tc));
+    _installLazyDetailDelegates();
+  }
   // Durable classification flags: _tcData (a JS property) does NOT survive the
   // outerHTML/innerHTML snapshot+restore the live tool-call group uses on session
   // switch/restore, which would make _syncToolCallGroupSummary re-count restored
@@ -25041,6 +25207,45 @@ function buildToolCard(tc){
   else if(_isSkillUpdate(tc)){row.setAttribute('data-skill-update','1');row.removeAttribute('data-memory-save');}
   else {row.removeAttribute('data-memory-save');row.removeAttribute('data-skill-update');}
   return row;
+}
+
+function _hydrateToolCardDetail(row){
+  if(!row||!row.getAttribute||!row.hasAttribute('data-tool-detail-source')) return false;
+  if(row.getAttribute('data-transparent-detail-deferred')==='1'&&typeof _materializeTransparentToolDetail==='function'){
+    return _materializeTransparentToolDetail(row);
+  }
+  const card=row.querySelector('.tool-card');
+  if(!card) return false;
+  if(!card.querySelector('.tool-card-detail')){
+    let tc=row._tcData;
+    if(!tc){ try{ tc=JSON.parse(row.getAttribute('data-tool-detail-source')); }catch(_){ return false; } }
+    const rebuilt=buildToolCard(tc,{eagerDetail:true});
+    const detail=rebuilt.querySelector('.tool-card-detail');
+    if(!detail) return false;
+    card.appendChild(detail);
+    if(typeof _postProcessWithAnchorSuppression==='function') _postProcessWithAnchorSuppression(detail);
+  }
+  row.removeAttribute('data-tool-detail-source');
+  return true;
+}
+function _installLazyDetailDelegates(){
+  if(typeof document==='undefined'||!document.addEventListener||document._lazyToolDetailDelegate) return;
+  document._lazyToolDetailDelegate=true;
+  // Capture before existing inline/delegated disclosure handlers toggle .open.
+  // One reusable listener also works on restored innerHTML (no row closures).
+  document.addEventListener('click',event=>{
+    const target=event.target&&event.target.closest?event.target:null;
+    const header=target&&target.closest('.tool-card-header,.thinking-card-header');
+    if(!header||target.closest('button,a,input,textarea,select,[data-no-toggle]')) return;
+    const row=header.closest('.tool-card-row[data-tool-detail-source]');
+    if(row) _hydrateToolCardDetail(row);
+    // Existing live/thinking cards may already contain structured raw blocks.
+    // Their disclosure toggles run after capture; initialize only once visible.
+    const card=header.closest('.tool-card,.thinking-card');
+    if(card&&typeof queueMicrotask==='function') queueMicrotask(()=>{
+      if(card.classList.contains('open')) initTreeViews(card);
+    });
+  },true);
 }
 
 function _colorDiffLines(text){
@@ -25742,75 +25947,87 @@ function _structuredCodeShowTree(mode,threshold,lineCount){
 
 function initTreeViews(container){
   const root=container||document;
+  _installLazyDetailDelegates();
   root.querySelectorAll('.code-tree-wrap:not([data-tree-init])').forEach(wrap=>{
+    // A global post-processing pass must not build trees behind disclosures.
+    // Explicitly hydrating a new tool detail is the about-to-expand exception.
+    const hydratingDetail=container&&container.matches&&container.matches('.tool-card-detail');
+    if(!hydratingDetail&&wrap.closest&&wrap.closest('.tool-card:not(.open),.thinking-card:not(.open)')) return;
     const rawText=wrap.dataset.raw;
     const lang=wrap.dataset.lang;
     let parsed=null;
-    let parseFailed=false;
-    // Try JSON parse
-    try{ parsed=JSON.parse(rawText); }catch(e){ parseFailed=(lang==='json'); }
-    // YAML: lazy-load js-yaml if needed
-    if(!parsed && lang==='yaml'){
+    try{ parsed=JSON.parse(rawText); }catch(_){ /* YAML or fragment */ }
+    if(!parsed&&lang==='yaml'){
       if(typeof jsyaml!=='undefined'){
-        try{ parsed=jsyaml.load(rawText); }catch(e){ parseFailed=true; }
+        try{ parsed=jsyaml.load(rawText); }catch(_){ /* raw-only fragment */ }
       }else{
-        // Defer: remove init marker so we retry after load.
-        // Note: if CDN load fails, s.onerror does NOT call back —
-        // the wrap stays un-initialised (raw view only), which is safe.
-        wrap.removeAttribute('data-tree-init');
         _loadJsyamlThen(initTreeViews);
         return;
       }
     }
-    // Mark as initialised only after we've committed to a render decision
     wrap.setAttribute('data-tree-init','1');
-    if(!parsed || typeof parsed!=='object'){
-      // No tree view for non-object values or unparseable content. LLMs often
-      // emit JSON fragments (a bare "key": "val" line, snippets with ..., etc.)
-      // that legitimately fail JSON.parse; surfacing a "parse failed" note for
-      // those was pure noise. The block still renders as syntax-highlighted raw,
-      // so just fall through silently. (parseFailed is retained for clarity.)
-      void parseFailed;
-      return; // leave as raw view
-    }
+    if(!parsed||typeof parsed!=='object') return;
     const lineCount=rawText.split('\n').length;
-    // Default view is user-configurable (#484 follow-up). 'on' => always Tree,
-    // 'off' => always Raw, 'auto' => Tree only when the block is >= the
-    // configured line threshold (default 10, preserving the original behavior).
-    // The per-block Raw/Tree toggle below always remains available regardless.
     const showTree=_structuredCodeShowTree(_structuredCodeMode(),_structuredCodeThreshold(),lineCount);
-    // Build tree DOM
-    const treeDiv=document.createElement('div');
-    treeDiv.className='tree-view'+(showTree?'':' tree-hidden');
-    treeDiv.appendChild(_buildTreeDOM(parsed, 0));
-    // Toggle button in header
     const header=wrap.querySelector('.pre-header');
     if(header){
       const toggle=document.createElement('button');
       toggle.className='tree-toggle-btn';
       toggle.textContent=showTree?t('raw_view'):t('tree_view');
-      toggle.onclick=(e)=>{
-        e.stopPropagation();
-        const isTreeHidden=treeDiv.classList.contains('tree-hidden');
-        treeDiv.classList.toggle('tree-hidden',!isTreeHidden);
-        const rawPre=wrap.querySelector('.tree-raw-view');
-        if(rawPre) rawPre.style.display=isTreeHidden?'none':'';
-        toggle.textContent=isTreeHidden?t('raw_view'):t('tree_view');
-      };
+      // Inline reusable handlers survive session-cache innerHTML round-trips.
+      toggle.setAttribute('onclick','event.stopPropagation();_toggleStructuredTree(this)');
       header.style.display='flex';
       header.style.justifyContent='space-between';
       header.style.alignItems='center';
       header.appendChild(toggle);
     }
-    if(!showTree){
-      const rawPre=wrap.querySelector('.tree-raw-view');
-      if(rawPre) rawPre.style.display='';
-    } else {
-      const rawPre=wrap.querySelector('.tree-raw-view');
-      if(rawPre) rawPre.style.display='none';
-    }
-    wrap.appendChild(treeDiv);
+    // Raw-default blocks used to recursively allocate a complete hidden tree.
+    // The first Tree click builds it instead; later toggles reuse that DOM.
+    if(showTree) _ensureStructuredTree(wrap,parsed);
+    const rawPre=wrap.querySelector('.tree-raw-view');
+    if(rawPre) rawPre.style.display=showTree?'none':'';
   });
+}
+function _ensureStructuredTree(wrap, parsed){
+  let tree=wrap&&wrap.querySelector('.tree-view');
+  if(tree) return tree;
+  if(!wrap) return null;
+  if(parsed===undefined){
+    try{ parsed=JSON.parse(wrap.dataset.raw); }catch(_){
+      if(wrap.dataset.lang==='yaml'&&typeof jsyaml!=='undefined'){
+        try{ parsed=jsyaml.load(wrap.dataset.raw); }catch(_){ return null; }
+      }
+    }
+  }
+  if(!parsed||typeof parsed!=='object') return null;
+  tree=document.createElement('div');
+  tree.className='tree-view';
+  tree.appendChild(_buildTreeDOM(parsed,0));
+  wrap.appendChild(tree);
+  return tree;
+}
+function _toggleStructuredTree(toggle){
+  const wrap=toggle&&toggle.closest('.code-tree-wrap');
+  if(!wrap) return;
+  if(wrap.dataset.lang==='yaml'&&typeof jsyaml==='undefined'){
+    _loadJsyamlThen(()=>_toggleStructuredTree(toggle));
+    return;
+  }
+  const existing=wrap.querySelector('.tree-view');
+  const show=!existing||existing.classList.contains('tree-hidden');
+  const tree=_ensureStructuredTree(wrap);
+  if(!tree) return;
+  tree.classList.toggle('tree-hidden',!show);
+  const rawPre=wrap.querySelector('.tree-raw-view');
+  if(rawPre) rawPre.style.display=show?'none':'';
+  toggle.textContent=show?t('raw_view'):t('tree_view');
+}
+function _toggleStructuredTreeNode(header){
+  const body=header&&header.nextElementSibling;
+  if(!body||!body.classList.contains('tree-children')) return;
+  const wasCollapsed=body.classList.contains('tree-collapsed');
+  body.classList.toggle('tree-collapsed',!wasCollapsed);
+  if(header.firstChild&&header.firstChild.nodeType===3) header.firstChild.nodeValue=wasCollapsed?'▾ ':'▸ ';
 }
 
 function _buildTreeDOM(val, depth){
@@ -25837,7 +26054,7 @@ function _buildTreeDOM(val, depth){
     });
     el.appendChild(header);
     el.appendChild(body);
-    header.onclick=(()=>{const c=body.classList.contains('tree-collapsed'); body.classList.toggle('tree-collapsed'); header.innerHTML=(c?'▾ ':'▸ ')+`<span class="tree-bracket">[</span><span class="tree-count">${val.length}</span><span class="tree-bracket">]</span>`;});
+    header.setAttribute('onclick','event.stopPropagation();_toggleStructuredTreeNode(this)');
     return el;
   }
   if(typeof val==='object'){
@@ -25859,7 +26076,7 @@ function _buildTreeDOM(val, depth){
     });
     el.appendChild(header);
     el.appendChild(body);
-    header.onclick=(()=>{const c=body.classList.contains('tree-collapsed'); body.classList.toggle('tree-collapsed'); header.innerHTML=(c?'▾ ':'▸ ')+`<span class="tree-bracket">{</span><span class="tree-count">${keys.length}</span><span class="tree-bracket">}</span>`;});
+    header.setAttribute('onclick','event.stopPropagation();_toggleStructuredTreeNode(this)');
     return el;
   }
   el.innerHTML=`<span class="tree-val">${esc(String(val))}</span>`;
@@ -25887,13 +26104,7 @@ function addCopyButtons(container){
     const btn=document.createElement('button');
     btn.className='code-copy-btn';
     btn.textContent=t('copy');
-    btn.onclick=(e)=>{
-      e.stopPropagation();
-      _copyText(codeEl.textContent).then(()=>{
-        btn.textContent=t('copied');
-        setTimeout(()=>{btn.textContent=t('copy');},1500);
-      }).catch(()=>{btn.textContent=t('copy_failed');setTimeout(()=>{btn.textContent=t('copy');},1500);});
-    };
+    btn.setAttribute('onclick','event.stopPropagation();_copyCodeBlock(this)');
     if(header&&header.classList.contains('pre-header')){
       header.style.display='flex';
       header.style.justifyContent='space-between';
@@ -25908,6 +26119,17 @@ function addCopyButtons(container){
     // sibling .pre-header is skipped by the selector on the next pass too.
     codeEl.dataset.copyBtn='1';
   });
+}
+
+function _copyCodeBlock(btn){
+  const header=btn&&btn.closest('.pre-header');
+  const pre=btn&&(btn.closest('pre')||(header&&header.nextElementSibling));
+  const code=pre&&pre.querySelector('code');
+  if(!code) return;
+  _copyText(code.textContent).then(()=>{
+    btn.textContent=t('copied');
+    setTimeout(()=>{btn.textContent=t('copy');},1500);
+  }).catch(()=>{btn.textContent=t('copy_failed');setTimeout(()=>{btn.textContent=t('copy');},1500);});
 }
 
 let _mermaidLoading=false;

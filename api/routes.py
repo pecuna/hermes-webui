@@ -12,6 +12,7 @@ import errno
 import io
 import gzip
 import json
+import math
 from api.sse_chunked import end_sse_headers
 import logging
 import mimetypes
@@ -18172,6 +18173,8 @@ def _handle_session_get(handler, parsed) -> bool:
                 for row in _all_msgs
             )
         )
+        # Metadata has no transcript to authorize. Avoid reconstructing full
+        # history for polls; revisions belong only to complete message loads.
         if (
             load_messages
             and not raw.get("read_only")
@@ -18324,6 +18327,521 @@ def _handle_session_get(handler, parsed) -> bool:
         attach_todo_state(sess, msgs)
         sess = _merge_cli_sidebar_metadata(sess, cli_meta)
         return j(handler, {"session": public_session_projection(sess)})
+
+
+# ── Active web-session observability API (/api/sessions/active) ──────────────
+# Smith-local overlay: a read-only, projection-only REST view of *active* WebUI
+# web sessions. It answers one operational question — "which sessions are
+# working right now, with how much context, on which model, since when" — using
+# only live in-process state plus the sidebar index, so a GET never loads a
+# transcript sidecar and never mutates anything.
+#
+# Attribute provenance is explicit in every row:
+#   * is_responding / active_stream_id / run_phase come from the live
+#     STREAMS + ACTIVE_RUNS registries (the same authority _active_stream_ids()
+#     and the sidebar overlay use).
+#   * context_used_tokens follows the composer context-ring rule in
+#     static/ui.js: post_compression_context_tokens_estimate when >0, otherwise
+#     last_prompt_tokens, and NEVER cumulative input_tokens (#1436 rationale:
+#     cumulative tokens over the window produce >100% nonsense).
+#   * started_responding_at is the live turn start (pending_started_at, falling
+#     back to the ACTIVE_RUNS registration timestamp).
+# A live turn's context value is the last completed model call for that session
+# — mid-stream deltas exist only inside the worker's SSE closure, so reporting
+# them here would require touching the streaming hot path. `context_scope`
+# records that boundary instead of implying a fresher number.
+
+_SESSIONS_ACTIVE_RECENT_DEFAULT_MINUTES = 30
+_SESSIONS_ACTIVE_RECENT_MAX_MINUTES = 24 * 60
+_SESSIONS_ACTIVE_DEFAULT_LIMIT = 50
+_SESSIONS_ACTIVE_MAX_LIMIT = 500
+
+
+def _sessions_active_int(value):
+    """Coerce a persisted counter to a non-negative int, or None when absent."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _sessions_active_timestamp(value):
+    """Coerce a unix timestamp to float, rejecting non-finite/non-positive."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _sessions_active_iso(value):
+    """ISO-8601 UTC rendering of a unix timestamp (same shape as other routes)."""
+    ts = _sessions_active_timestamp(value)
+    if ts is None:
+        return None
+    import datetime as _dt
+
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sessions_active_index_rows() -> list:
+    """Sidebar index rows as a list of dicts (no transcripts touched).
+
+    The index is the canonical lightweight session registry, so evicted sessions
+    stay describable without reading a sidecar. Returns [] when it is missing or
+    malformed rather than raising into the request path.
+    """
+    try:
+        from api.config import SESSION_INDEX_FILE
+
+        if not SESSION_INDEX_FILE.exists():
+            return []
+        entries = json.loads(SESSION_INDEX_FILE.read_bytes())
+    except Exception:
+        logger.debug("Failed reading sidebar session index", exc_info=True)
+        return []
+    return entries if isinstance(entries, list) else []
+
+
+def _sessions_active_routed_model(routing):
+    """Best-effort actually-served model from a gateway_routing dict."""
+    if not isinstance(routing, dict):
+        return None
+    for key in ("model", "served_model", "selected_model", "target_model", "upstream_model"):
+        value = routing.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _active_run_index_for_sessions():
+    """Index live agent workers by session id -> most recent run metadata.
+
+    ACTIVE_RUNS is the authority for worker liveness (see models._active_stream_ids);
+    entries carry session_id/started_at/phase recorded by streaming.py. Read under
+    its own lock and copied out so no session state is held while formatting.
+    """
+    indexed: dict[str, dict] = {}
+    try:
+        with ACTIVE_RUNS_LOCK:
+            snapshot = [dict(entry or {}) for entry in (ACTIVE_RUNS or {}).values()]
+    except Exception:
+        logger.debug("Failed to snapshot ACTIVE_RUNS for /api/sessions/active", exc_info=True)
+        return indexed
+    for entry in snapshot:
+        sid = str(entry.get("session_id") or "").strip()
+        if not sid:
+            continue
+        started = _sessions_active_timestamp(entry.get("started_at")) or 0.0
+        previous = indexed.get(sid)
+        previous_started = _sessions_active_timestamp((previous or {}).get("started_at")) or 0.0
+        if previous is None or started >= previous_started:
+            indexed[sid] = entry
+    return indexed
+
+
+def _sessions_active_context(source):
+    """Context used/total for one session row-or-object, with its provenance.
+
+    `source` is a live Session (attribute access) or a sidebar index row (dict).
+    Returns (used, used_source, total, percent, scope). `used` is None when the
+    session has no recorded prompt token count yet — never a fabricated value.
+    """
+    def field(name):
+        if isinstance(source, dict):
+            return source.get(name)
+        return getattr(source, name, None)
+
+    estimate = _sessions_active_int(field("post_compression_context_tokens_estimate"))
+    prompt = _sessions_active_int(field("last_prompt_tokens"))
+    if estimate:
+        used, used_source = estimate, "post_compression_context_tokens_estimate"
+    elif prompt:
+        used, used_source = prompt, "last_prompt_tokens"
+    else:
+        used, used_source = None, None
+
+    total = _sessions_active_int(field("context_length")) or _sessions_active_int(
+        field("config_context_length")
+    )
+    percent = None
+    if used and total:
+        percent = round((used / total) * 100, 1)
+    return used, used_source, total, percent, "persisted_last_model_call"
+
+
+def _sessions_active_last_turn_started_at(session):
+    """Durable start of the last turn, from the in-memory transcript only.
+
+    The WebUI persists the turn start as the user message timestamp (streaming
+    records pending_started_at as `_ts`), so the last user row is truthful.
+    Index-only rows carry no messages, so this stays None for them rather than
+    being guessed from updated_at.
+    """
+    messages = getattr(session, "messages", None)
+    if not isinstance(messages, list):
+        return None
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        ts = _sessions_active_timestamp(message.get("_ts") or message.get("timestamp"))
+        if ts is not None:
+            return ts
+        break
+    return None
+
+
+_SESSIONS_ACTIVE_OPEN_TURN_CAP_SECONDS = 6 * 3600
+_RE_JOURNAL_SHARD = re.compile(r"^(?P<sid>[0-9A-Za-z_.\-]+)~(?P<pid>\d+)\.jsonl$")
+_SESSIONS_ACTIVE_JOURNAL_PHASES = {
+    "submitted": "queued",
+    "worker_started": "running",
+    "assistant_started": "generating",
+}
+
+
+def _sessions_active_process_start_epoch(pid: int) -> float | None:
+    """Epoch second when /proc pid began, or None when unavailable."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read().decode("utf-8", "replace")
+        # The comm field may contain spaces/parens; starttime follows last ')'.
+        fields = raw[raw.rfind(")") + 2 :].split()
+        ticks = float(fields[19])  # field 22 overall; 0-based after comm strip
+        btime = 0.0
+        with open("/proc/stat", "rb") as fh:
+            for line in fh:
+                if line.startswith(b"btime "):
+                    btime = float(line.split()[1])
+                    break
+        if not btime:
+            return None
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return None
+
+
+def _sessions_active_journal_open_turns(now: float) -> dict:
+    """Open (non-terminal) turns per session from durable turn-journal shards.
+
+    ACTIVE_RUNS/STREAMS are per-process registries invisible to other process-
+    es; the WebUI worker appends crash-safe turn lifecycle events to disk, so
+    the journal is the authoritative cross-process liveness record. A turn is
+    open when its latest event is non-terminal and recent (capped so a worker
+    killed hard cannot look "responding" forever). The shard name embeds the
+    writer pid ({sid}~{pid}.jsonl): the writer must still be running, and for
+    foreign pids must have started BEFORE the turn opened, so a restarted
+    WebUI (turn interrupted mid-flight) or pid reuse cannot fake liveness.
+    """
+    from api import config as _cfg
+    from api.turn_journal import TURN_JOURNAL_DIR_NAME, is_terminal_turn_event
+
+    out: dict[str, dict] = {}
+    try:
+        root = Path(_cfg.SESSION_DIR) / TURN_JOURNAL_DIR_NAME
+    except Exception:
+        return out
+    if not root.is_dir():
+        return out
+    try:
+        shards = list(root.glob("*.jsonl"))
+    except OSError:
+        return out
+    my_pid = os.getpid()
+    for shard in shards:
+        try:
+            if now - shard.stat().st_mtime > _SESSIONS_ACTIVE_OPEN_TURN_CAP_SECONDS:
+                continue
+            match = _RE_JOURNAL_SHARD.match(shard.name)
+            if not match:
+                # Legacy {sid}.jsonl has no writer pid, so liveness cannot be
+                # attributed; never claim responding from an unattributable row.
+                continue
+            sid = match.group("sid")
+            pid = int(match.group("pid"))
+            raw = shard.read_bytes()[-8192:]
+        except OSError:
+            continue
+        truncated = len(raw) == 8192
+        lines = raw.decode("utf-8", "replace").splitlines()
+        if truncated and lines:
+            lines = lines[1:]  # first line may be cut mid-record
+        latest: dict[str, dict] = {}
+        started: dict[str, float] = {}
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            turn_id = str(event.get("turn_id") or "")
+            try:
+                ts = float(event.get("created_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not turn_id or ts <= 0:
+                continue
+            prev = latest.get(turn_id)
+            if prev is None or ts >= float(prev.get("created_at") or 0):
+                latest[turn_id] = event
+            started[turn_id] = min(started.get(turn_id, ts), ts)
+        for turn_id, event in latest.items():
+            if is_terminal_turn_event(event):
+                continue
+            event_name = str(event.get("event") or "")
+            phase = _SESSIONS_ACTIVE_JOURNAL_PHASES.get(event_name, "running")
+            turn_started = started.get(turn_id) or 0.0
+            if not turn_started or now - turn_started > _SESSIONS_ACTIVE_OPEN_TURN_CAP_SECONDS:
+                continue
+            if pid != my_pid:
+                if not Path(f"/proc/{pid}").exists():
+                    continue  # writer died; the open record is a crash artifact
+                proc_start = _sessions_active_process_start_epoch(pid)
+                if proc_start is not None and proc_start > turn_started:
+                    continue  # pid was recycled by a younger process
+            candidate = {
+                "turn_id": turn_id,
+                "stream_id": event.get("stream_id"),
+                "started_ts": turn_started,
+                "phase": phase,
+                "pid": pid,
+            }
+            known = out.get(sid)
+            if known is None or turn_started >= known["started_ts"]:
+                out[sid] = candidate
+    return out
+
+
+def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcript, journal_turn=None, prompt_state=None):
+    """Project one session (live Session or index row) into an API entry."""
+    is_dict = isinstance(source, dict)
+
+    def field(name):
+        if is_dict:
+            return source.get(name)
+        return getattr(source, name, None)
+
+    sid = str(field("session_id") or "").strip()
+    stream_id = field("active_stream_id") or (live_run or {}).get("stream_id") or None
+    run_started = _sessions_active_timestamp((live_run or {}).get("started_at"))
+    pending_started = _sessions_active_timestamp(field("pending_started_at"))
+    journal_started = _sessions_active_timestamp((journal_turn or {}).get("started_ts"))
+    turn_started = pending_started or run_started or journal_started
+
+    journal_stream = (journal_turn or {}).get("stream_id")
+    in_registry = bool(
+        (stream_id and stream_id in active_stream_ids)
+        or (journal_stream and journal_stream in active_stream_ids)
+    )
+    is_responding = live_run is not None or in_registry or journal_turn is not None
+    if journal_turn is not None and not stream_id:
+        stream_id = journal_stream
+    used, used_source, total, percent, scope = _sessions_active_context(source)
+
+    title = field("title") or field("display_title") or None
+    entry = {
+        "session_id": sid,
+        "title": title,
+        "workspace": field("workspace"),
+        "profile": field("profile"),
+        "source": field("source_label") or field("session_source") or field("source_tag"),
+        "model": field("model"),
+        "model_provider": field("model_provider"),
+        "routed_model": _sessions_active_routed_model(field("gateway_routing")),
+        "is_responding": bool(is_responding),
+        "active_stream_id": stream_id,
+        "run_phase": (live_run or {}).get("phase") or (journal_turn or {}).get("phase"),
+        "started_responding_at": _sessions_active_iso(turn_started),
+        "started_responding_at_ts": turn_started,
+        "responding_duration_seconds": (
+            round(max(0.0, time.time() - turn_started), 1)
+            if is_responding and turn_started
+            else None
+        ),
+        "context_used_tokens": used,
+        "context_used_source": used_source,
+        "context_total_tokens": total,
+        "context_used_percent": percent,
+        "context_scope": scope,
+        "threshold_tokens": _sessions_active_int(field("threshold_tokens")),
+        "has_pending_user_message": bool(field("has_pending_user_message")),
+        "updated_at": _sessions_active_iso(field("updated_at")),
+        "last_message_at": _sessions_active_iso(field("last_message_at")),
+    }
+    from api.session_prompt_state import prompt_fields
+    entry.update(prompt_fields(prompt_state))
+    if include_transcript and not is_dict:
+        # Only live-cached sessions hold messages; never disk-read a sidecar
+        # just to date a finished turn.
+        last_turn = _sessions_active_last_turn_started_at(source)
+        entry["last_turn_started_at"] = _sessions_active_iso(last_turn)
+        entry["last_turn_started_at_ts"] = last_turn
+    return entry
+
+
+def _handle_sessions_active_api(handler, parsed) -> bool:
+    """GET /api/sessions/active — read-only projection of active WebUI sessions.
+
+    Query parameters:
+      include=active|recent|all   default "active" (sessions with a live worker)
+      recent_minutes=N            window for include=recent (default 30, max 1440)
+      limit=N                     max rows (default 50, max 500)
+      all_profiles=1              aggregate across profiles (isolated mode respected)
+
+    Rows sort most-recently-active first. Values are labelled by provenance; a
+    value with no recorded source is null, never inferred.
+    """
+    include = (parse_qs(parsed.query).get("include", [""])[0].strip().lower() or "active")
+    if include not in ("active", "recent", "all"):
+        bad(handler, "include must be one of: active, recent, all")
+        return True
+    recent_minutes = _query_positive_int(
+        parsed,
+        "recent_minutes",
+        default=_SESSIONS_ACTIVE_RECENT_DEFAULT_MINUTES,
+        maximum=_SESSIONS_ACTIVE_RECENT_MAX_MINUTES,
+    )
+    if recent_minutes is None:
+        recent_minutes = _SESSIONS_ACTIVE_RECENT_DEFAULT_MINUTES
+    limit = _query_positive_int(
+        parsed, "limit", default=_SESSIONS_ACTIVE_DEFAULT_LIMIT, maximum=_SESSIONS_ACTIVE_MAX_LIMIT
+    )
+    if not limit:
+        limit = _SESSIONS_ACTIVE_DEFAULT_LIMIT
+
+    from api import profiles as profiles_api
+
+    key_profile = getattr(handler, "sessions_api_profile", None)
+    active_profile = key_profile or profiles_api.get_active_profile_name()
+    all_profiles = False if key_profile else _all_profiles_enabled(parsed)
+
+    try:
+        active_stream_ids = set(_active_stream_ids())
+    except Exception:
+        logger.debug("Failed reading active stream ids", exc_info=True)
+        active_stream_ids = set()
+    live_runs = _active_run_index_for_sessions()
+    from api.session_prompt_state import snapshot_pending_prompts
+    prompt_states = snapshot_pending_prompts()
+    # ACTIVE_RUNS/STREAMS are this process's in-memory registries, so they only
+    # cover the worker that wrote them. Readers outside the webui worker
+    # (CLI probes, monitors, mcp tooling) fold in the durable per-turn journal:
+    # an open turn whose writer pid is still alive. Inside the webui worker
+    # itself (bootstrap.py/server.py) ACTIVE_RUNS is fresher and authoritative,
+    # and the journal must never override it.
+    try:
+        _active_api_entry = os.path.basename(sys.argv[0] or "") if sys.argv else ""
+    except Exception:
+        _active_api_entry = ""
+    _active_api_in_worker = _active_api_entry in ("bootstrap.py", "server.py") or (
+        os.environ.get("HERMES_WEBUI_ACTIVE_API_DISABLE_JOURNAL") == "1"
+    )
+    journal_open = (
+        {} if _active_api_in_worker else _sessions_active_journal_open_turns(time.time())
+    )
+    now = time.time()
+    cutoff = now - (recent_minutes * 60)
+
+    # Live in-process sessions first: they hold the authoritative pending turn
+    # state and the freshest context counters. Snapshot under LOCK, then format
+    # outside it so a request never holds the global session lock while working.
+    with LOCK:
+        live_sessions = list(SESSIONS.values())
+
+    rows: dict[str, dict] = {}
+    for session in live_sessions:
+        sid = str(getattr(session, "session_id", "") or "").strip()
+        if not sid:
+            continue
+        if not all_profiles and not _profiles_match(getattr(session, "profile", None), active_profile):
+            continue
+        live_run = live_runs.get(sid)
+        journal_turn = journal_open.get(sid)
+        stream_id = getattr(session, "active_stream_id", None) or (live_run or {}).get("stream_id")
+        is_active = bool(
+            (stream_id and stream_id in active_stream_ids) or live_run is not None or journal_turn is not None or sid in prompt_states
+        )
+        if include == "active" and not is_active:
+            continue
+        if include == "recent" and not is_active:
+            updated = _sessions_active_timestamp(getattr(session, "updated_at", None)) or 0.0
+            if updated < cutoff:
+                continue
+        rows[sid] = _sessions_active_row(
+            session,
+            live_run=live_run,
+            active_stream_ids=active_stream_ids,
+            include_transcript=True,
+            prompt_state=prompt_states.get(sid),
+            journal_turn=journal_turn,
+        )
+
+    # Sessions evicted from the memory cache are still described by the sidebar
+    # index; for include=recent/all they may be exactly what the caller wants,
+    # and for include=active an evicted-but-running session must not disappear.
+    # Skip the index only when it cannot add anything: include=active, and both
+    # the in-memory run registry and the journal cover everything they know.
+    if include != "active" or prompt_states or journal_open or not set(live_runs).issubset(rows):
+        for item in _sessions_active_index_rows():
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("session_id") or "").strip()
+            if not sid or sid in rows:
+                continue
+            if not all_profiles and not _profiles_match(item.get("profile"), active_profile):
+                continue
+            live_run = live_runs.get(sid)
+            journal_turn = journal_open.get(sid)
+            stream_id = item.get("active_stream_id") or (live_run or {}).get("stream_id")
+            is_active = bool(
+                (stream_id and stream_id in active_stream_ids) or live_run is not None or journal_turn is not None or sid in prompt_states
+            )
+            if include == "active" and not is_active:
+                continue
+            if include == "recent" and not is_active:
+                updated = _sessions_active_timestamp(item.get("updated_at")) or 0.0
+                if updated < cutoff:
+                    continue
+            rows[sid] = _sessions_active_row(
+                item,
+                live_run=live_run,
+                active_stream_ids=active_stream_ids,
+                include_transcript=False,
+                prompt_state=prompt_states.get(sid),
+                journal_turn=journal_turn,
+            )
+
+    entries = list(rows.values())
+    entries.sort(
+        key=lambda row: (
+            bool(row.get("is_responding")),
+            _sessions_active_timestamp(row.get("started_responding_at_ts")) or 0.0,
+            _sessions_active_timestamp(row.get("last_message_at")) or 0.0,
+            _sessions_active_timestamp(row.get("updated_at")) or 0.0,
+        ),
+        reverse=True,
+    )
+    responding = sum(1 for row in entries if row["is_responding"])
+    j(
+        handler,
+        {
+            "generated_at": _sessions_active_iso(now),
+            "include": include,
+            "recent_minutes": recent_minutes if include != "active" else None,
+            "active_profile": active_profile,
+            "all_profiles": all_profiles,
+            "total": len(entries),
+            "responding_count": responding,
+            "limit": limit,
+            "sessions": entries[:limit],
+        },
+        pretty=False,
+    )
+    return True
 
 
 def handle_get(handler, parsed) -> bool:
@@ -19140,6 +19658,9 @@ def handle_get(handler, parsed) -> bool:
             return j(handler, _session_list_payload_to_response(payload), pretty=False)
         finally:
             diag.finish()
+
+    if parsed.path == "/api/sessions/active":
+        return _handle_sessions_active_api(handler, parsed)
 
     if parsed.path == "/api/projects":
         # ── Profile scoping (#1614) ────────────────────────────────────────
@@ -36336,9 +36857,13 @@ def _handle_session_compress(handler, body):
         return bad(handler, "Session is still streaming; wait for the current turn to finish.", 409)
 
     try:
-        from api.streaming import _sanitize_messages_for_api
+        from api.streaming import _sanitize_messages_for_api, _session_context_messages
 
-        messages = _sanitize_messages_for_api(s.messages)
+        # The UI archive intentionally retains pre-compaction turns. Replaying
+        # it here resurrects discarded context on every manual /compress.
+        original_display_messages = _sanitize_messages_for_api(s.messages)
+        original_context_state = copy.deepcopy(getattr(s, "context_messages", None))
+        messages = _sanitize_messages_for_api(_session_context_messages(s))
         if len(messages) < 4:
             return bad(handler, "Not enough conversation to compress (need at least 4 messages).")
 
@@ -36512,7 +37037,10 @@ def _handle_session_compress(handler, body):
             )
             if current_stream_state != original_stream_state:
                 return bad(handler, "Session stream state changed during compression; please retry.", 409)
-            if _sanitize_messages_for_api(s.messages) != original_messages:
+            if (
+                _sanitize_messages_for_api(s.messages) != original_display_messages
+                or getattr(s, "context_messages", None) != original_context_state
+            ):
                 return bad(handler, "Session was modified during compression; please retry.", 409)
 
             from api.session_ops import _truncation_watermark_for
@@ -36541,7 +37069,10 @@ def _handle_session_compress(handler, body):
             s.truncation_watermark = compress_watermark
             s.truncation_boundary = compress_watermark
             s.compression_anchor_mode = "manual"
-            s.last_prompt_tokens = new_tokens
+            # No model request has run yet: retain last provider usage and
+            # replace the old pending-context estimate, which takes precedence
+            # in the UI meter. A rough history count is not measured usage.
+            s.post_compression_context_tokens_estimate = new_tokens
             s.save()
             # Drop stale backups that would undo an intentional manual compress.
             try:

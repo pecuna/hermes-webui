@@ -359,7 +359,8 @@ def test_session_compress_roundtrip(monkeypatch, cleanup_test_sessions):
     assert loaded.compression_anchor_mode == "manual"
     assert loaded.truncation_watermark is not None
     assert loaded.truncation_boundary == loaded.truncation_watermark
-    assert loaded.last_prompt_tokens is not None
+    assert loaded.last_prompt_tokens is None  # no provider call during compression
+    assert loaded.post_compression_context_tokens_estimate is not None
     assert persisted.compression_anchor_mode == "manual"
     assert persisted.truncation_watermark == loaded.truncation_watermark
     assert persisted.truncation_boundary == loaded.truncation_boundary

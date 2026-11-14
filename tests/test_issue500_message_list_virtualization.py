@@ -348,8 +348,8 @@ def test_render_messages_uses_virtual_window_and_spacer_measurement_path():
     assert "_messageVirtualSpacer(virtualWindow.bottomPad,'after')" in render_body
     assert "_updateMessageVirtualMeasurements(renderVisWithIdx, renderVisibleIdxs, virtualWindow);" in render_body
     assert "const renderableRawIdxs=new Set(visWithIdx.map(e=>e.rawIdx));" in render_body
-    assert "if(virtualWindow.virtualized&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;" in render_body
-    assert "if(hasServerOlder){" in render_body
+    assert "if((virtualWindow.virtualized||virtualWindow.paged)&&renderableRawIdxs.has(aIdx)&&!renderedRawIdxs.has(aIdx)) continue;" in render_body
+    assert "if(hasServerOlder || (virtualWindow.paged&&virtualWindow.start>0)){" in render_body
     assert "_showEarlierRenderedMessages();" not in render_body
     top_spacer_idx = render_body.index("_messageVirtualSpacer(virtualWindow.topPad,'before')")
     indicator_idx = render_body.index("indicator.id='loadOlderIndicator';")
@@ -826,9 +826,9 @@ const undef = _currentMessageVirtualWindow(visWithIdx, 50);
 console.log(JSON.stringify({off, on, undef}));
 """
     metrics = json.loads(_run_node(source))
-    # OFF → full, non-virtualized window covering every row
+    # OFF → bounded, non-virtualized latest page; history stays in S.messages.
     assert metrics["off"]["virtualized"] is False
-    assert metrics["off"]["start"] == 0
+    assert metrics["off"]["start"] == 150
     assert metrics["off"]["end"] == 200
     assert metrics["off"]["topPad"] == 0
     assert metrics["off"]["bottomPad"] == 0

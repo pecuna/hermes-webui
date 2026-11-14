@@ -5368,6 +5368,7 @@ async function _loadOlderMessages() {
   // bails out so we never prepend stale older messages onto a freshly
   // rebuilt transcript (#1937).
   const startGeneration = _messagesGeneration;
+  const startNavigation = typeof _messagePageNavigationGeneration==='number'?_messagePageNavigationGeneration:null;
   try {
     // Two strategies, chosen by whether the growing tail window still fits under
     // the server's msg_limit ceiling (_MSG_LIMIT_MAX, mirroring backend
@@ -5533,6 +5534,12 @@ async function _loadOlderMessages() {
     _messageRenderWindowSize=_currentMessageRenderWindowSize()+Math.max(addedRenderable, MESSAGE_RENDER_WINDOW_DEFAULT);
     _messagesTruncated = !!responseSession._messages_truncated;
     _oldestIdx = responseSession._messages_offset || 0;
+    if(startNavigation!==null&&startNavigation!==_messagePageNavigationGeneration){
+      // Data has been safely reconciled, but a newer explicit navigation owns
+      // the viewport. Rebuild new indices without restoring the old scroll owner.
+      renderMessages({preserveScroll:true});
+      return;
+    }
     renderMessages({ preserveScroll: true });
     if (container) {
       // Prepending older messages must not teleport the reader. Anchor to the
@@ -12745,7 +12752,13 @@ async function deleteSession(sid, beforeDelete=null){
 
 // ── Project helpers ─────────────────────────────────────────────────────
 
-const PROJECT_COLORS=['#7cb9ff','#f5c542','#e94560','#50c878','#c084fc','#fb923c','#67e8f9','#f472b6'];
+// Keep the original presets first so existing colours remain familiar.
+const PROJECT_COLORS=[
+  '#7cb9ff','#f5c542','#e94560','#50c878','#c084fc','#fb923c','#67e8f9','#f472b6',
+  '#2563eb','#4f46e5','#7c3aed','#a855f7','#d946ef','#db2777','#e11d48','#dc2626',
+  '#ea580c','#d97706','#ca8a04','#84cc16','#16a34a','#059669','#0d9488','#0891b2',
+  '#38bdf8','#a5b4fc','#d8b4fe','#fda4af','#fdba74','#bef264','#94a3b8','#a8a29e',
+];
 
 // Teardown hook for the currently mounted project picker (see
 // _showProjectPicker). Kept at module scope so opening a second picker — and
@@ -14730,7 +14743,7 @@ function _showProjectContextMenu(e, proj, chip){
   // which is undefined in this codebase and falls back to transparent, letting
   // the session list show through the menu). Same variable used by
   // .session-action-menu and other floating popovers.
-  menu.style.cssText='position:fixed;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:6px 0;z-index:9999;min-width:140px;box-shadow:0 4px 16px rgba(0,0,0,.35);';
+  menu.style.cssText='position:fixed;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:6px 0;z-index:9999;min-width:140px;max-height:calc(100vh - 16px);overflow-y:auto;box-sizing:border-box;box-shadow:0 4px 16px rgba(0,0,0,.35);';
   menu.style.left=e.clientX+'px';
   menu.style.top=e.clientY+'px';
 
@@ -14743,13 +14756,21 @@ function _showProjectContextMenu(e, proj, chip){
   renameItem.onclick=()=>{menu.remove();_startProjectRename(proj,chip);};
   menu.appendChild(renameItem);
 
-  // Color picker row
+  // Preset grid: bounded width and native buttons for keyboard activation.
   const colorRow=document.createElement('div');
-  colorRow.style.cssText='display:flex;gap:5px;padding:7px 14px;align-items:center;';
+  colorRow.style.cssText='display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;padding:7px 14px;width:294px;max-width:calc(100vw - 18px);box-sizing:border-box;';
+  colorRow.setAttribute('role','group');
+  colorRow.setAttribute('aria-label','Project color');
   PROJECT_COLORS.forEach(hex=>{
-    const dot=document.createElement('span');
-    dot.style.cssText=`width:16px;height:16px;border-radius:50%;background:${hex};cursor:pointer;display:inline-block;flex-shrink:0;`;
-    if(hex===(proj.color||'')) dot.style.outline='2px solid var(--text)';
+    const dot=document.createElement('button');
+    dot.type='button';
+    dot.dataset.projectColor=hex;
+    dot.title=hex;
+    dot.setAttribute('aria-label','Project color '+hex);
+    const selected=hex===(proj.color||'').toLowerCase();
+    dot.setAttribute('aria-pressed',String(selected));
+    dot.style.cssText=`width:100%;height:28px;padding:0;border:1px solid var(--border);border-radius:50%;background:${hex};cursor:pointer;box-sizing:border-box;`;
+    if(selected){dot.style.outline='2px solid var(--text)';dot.style.outlineOffset='1px';}
     dot.onclick=async()=>{
       menu.remove();
       try {

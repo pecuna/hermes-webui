@@ -83,16 +83,15 @@ class TestCodeCopyButton:
     """Code block copy button must also use _copyText."""
 
     def test_code_copy_uses_copyText(self):
-        """Code copy button onclick must call _copyText."""
+        """Reusable code-copy handler must retain _copyText and raw text."""
         src = _src("ui.js")
-        # Find addCopyButtons function
-        m = re.search(r"function addCopyButtons", src)
-        assert m, "addCopyButtons must exist"
-        fn = src[m.start():m.start() + 1000]
-        assert "_copyText" in fn, \
-            "Code copy button must use _copyText function"
-        assert "codeEl.textContent" in fn, \
-            "Code copy must copy the code element's textContent"
+        buttons = re.search(r"^function addCopyButtons\([\s\S]*?^}", src, re.M)
+        handler = re.search(r"^function _copyCodeBlock\([\s\S]*?^}", src, re.M)
+        assert buttons and handler, "Code-copy button and handler must exist"
+        assert "_copyCodeBlock(this)" in buttons.group(), \
+            "Cached code-copy buttons must invoke the reusable handler"
+        assert "_copyText(code.textContent)" in handler.group(), \
+            "Code-copy handler must copy the raw code text through _copyText"
 
     def test_code_copy_button_is_idempotent_for_header_blocks(self):
         """Repeated post-render passes must not append duplicate header buttons.

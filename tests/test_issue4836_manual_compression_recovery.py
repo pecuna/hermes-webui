@@ -127,7 +127,8 @@ def test_manual_compress_persists_truncation_boundary(monkeypatch, cleanup_test_
     assert loaded.compression_anchor_mode == "manual"
     assert loaded.truncation_watermark is not None
     assert loaded.truncation_boundary == loaded.truncation_watermark
-    assert loaded.last_prompt_tokens is not None
+    assert loaded.last_prompt_tokens is None  # no provider call during compression
+    assert loaded.post_compression_context_tokens_estimate is not None
     assert len(loaded.context_messages) == 2
     assert loaded.messages == original_messages
 

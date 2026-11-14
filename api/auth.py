@@ -1211,6 +1211,11 @@ def _safe_login_inner_next(query: str | None) -> str:
 def check_auth(handler, parsed) -> bool:
     """Check if request is authorized. Returns True if OK.
     If not authorized, sends 401 (API) or 302 redirect (page) and returns False."""
+    # Scoped machine credentials are independent of browser-login settings.
+    from api.observability_auth import check_api_key
+    api_key_result = check_api_key(handler, parsed)
+    if api_key_result is not None:
+        return api_key_result
     if not is_auth_enabled():
         return True
     # Public paths don't require auth

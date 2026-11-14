@@ -58,6 +58,7 @@ function _expandOutlineRenderWindow() {
     _currentMessageRenderWindowSize(),
     _messageRenderableMessageCount()
   );
+  // This no longer expands the mounted DOM; targets select their bounded page.
 }
 
 function _ensureOutlineMessagesLoaded(sid) {
@@ -98,6 +99,7 @@ async function _jumpToMessage(rawIdx) {
   window._sessionSearchJumpGen = (Number(window._sessionSearchJumpGen) || 0) + 1;
 
   const rowId = 'msg-user-' + rawIdx;
+  if (typeof _selectMessagePageForRawIdx === 'function' && _selectMessagePageForRawIdx(rawIdx)) { renderMessages({ preserveScroll: true }); }
   const targetRow = function() {
     const row = document.getElementById(rowId);
     // Loading full history changes local indices without rebuilding the DOM.
@@ -136,6 +138,7 @@ async function _jumpToMessage(rawIdx) {
     _cancelBottomSettle();
     _beginMessageJumpScroll(document.getElementById('messages'));
     _expandOutlineRenderWindow();
+    if (typeof _selectMessagePageForRawIdx === 'function') _selectMessagePageForRawIdx(rawIdx);
     if (typeof renderMessages === 'function') renderMessages({ preserveScroll: true });
     // Re-arm ownership after a potentially long synchronous render, before
     // starting the native animation. No arbitrary delay or bottom-follow race.
