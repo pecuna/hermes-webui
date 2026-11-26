@@ -18685,6 +18685,7 @@ def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcr
     if journal_turn is not None and not stream_id:
         stream_id = journal_stream
     used, used_source, total, percent, scope = _sessions_active_context(source)
+    compression_started = (live_run or {}).get("compression_started_at")
 
     title = field("title") or field("display_title") or None
     entry = {
@@ -18700,6 +18701,7 @@ def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcr
         "is_responding": bool(is_responding),
         "active_stream_id": stream_id,
         "run_phase": (live_run or {}).get("phase") or (journal_turn or {}).get("phase"),
+        "compression_started_at": compression_started if isinstance(compression_started, str) and compression_started else None,
         "started_responding_at": _sessions_active_iso(turn_started),
         "started_responding_at_ts": turn_started,
         "responding_duration_seconds": (

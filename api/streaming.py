@@ -17091,7 +17091,34 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
-            result = agent.run_conversation(**_run_conversation_kwargs)
+            # Smith overlay: mark an in-flight context compression on the
+            # ACTIVE_RUNS row so /api/sessions/active (and the dashboard) can
+            # show COMPRESSING. The structured observer wraps the agent's
+            # _compress_context directly — start and end are facts, not text
+            # matches — and clears the marker even on failed/deferred attempts.
+            # Registry-only: the browser SSE 'compressing' bridge is unchanged.
+            from api.compression_lifecycle import CompressionLifecycleObserver
+
+            def _compression_registry_emit(event, payload):
+                if event == 'compressing':
+                    from datetime import datetime as _dt, timezone as _tz
+                    update_active_run(
+                        stream_id,
+                        compression_started_at=_dt.now(_tz.utc).isoformat().replace('+00:00', 'Z'),
+                    )
+                elif event == 'compressed':
+                    update_active_run(
+                        stream_id,
+                        compression_started_at=None,
+                        compression_last_outcome=str((payload or {}).get('outcome') or 'unknown'),
+                    )
+
+            _compression_observer = CompressionLifecycleObserver(agent, _compression_registry_emit, session_id)
+            _compression_observer.install()
+            try:
+                result = agent.run_conversation(**_run_conversation_kwargs)
+            finally:
+                _compression_observer.restore()
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
             # wholesale-replacement authority for the settle must come from the
