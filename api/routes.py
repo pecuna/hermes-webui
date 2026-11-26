@@ -18617,19 +18617,47 @@ def _sessions_active_journal_open_turns(now: float) -> dict:
     return out
 
 
-def _sessions_active_reasoning_effort(value):
-    """Overlay: persisted per-session reasoning level, exactly as stored.
+def _sessions_active_reasoning_effort(value, profile=None):
+    """Overlay: effective reasoning level for display, never fabricated.
 
-    Returns a VALID_REASONING_EFFORTS value or None. Empty string means
-    provider default and legacy rows never persisted effort; both project as
-    None so consumers never see a fabricated level. Profile-level fallback is
-    deliberately NOT resolved here — the display must show what the session
-    itself carries.
+    The session's own persisted effort wins (a stored ``''`` means provider
+    default and projects as None). Legacy sessions (``None``) inherit the
+    profile's ``agent.reasoning_effort`` through
+    ``effective_session_reasoning_effort`` — the same source a turn starts
+    from. Values outside VALID_REASONING_EFFORTS never leave the API. The
+    profile default is memoized briefly because this builder runs per row per
+    poll and the isolated profile config read hits disk each call.
     """
-    if not isinstance(value, str):
-        return None
-    raw = value.strip().lower()
-    return raw if raw in VALID_REASONING_EFFORTS else None
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        return raw if raw in VALID_REASONING_EFFORTS else None
+    return _sessions_profile_default_reasoning_effort(profile)
+
+
+_SESSIONS_PROFILE_EFFORT_TTL_SECONDS = 5.0
+_sessions_profile_effort_cache: dict = {}
+
+
+def _sessions_profile_default_reasoning_effort(profile):
+    key = str(profile or "")
+    now = time.monotonic()
+    hit = _sessions_profile_effort_cache.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    effort = None
+    try:
+        from api.profiles import get_hermes_home_for_profile
+        raw = effective_session_reasoning_effort(None, get_hermes_home_for_profile(profile))
+        if isinstance(raw, str):
+            raw = raw.strip().lower()
+            if raw in VALID_REASONING_EFFORTS:
+                effort = raw
+    except Exception:
+        effort = None
+    if len(_sessions_profile_effort_cache) > 64:
+        _sessions_profile_effort_cache.clear()
+    _sessions_profile_effort_cache[key] = (now + _SESSIONS_PROFILE_EFFORT_TTL_SECONDS, effort)
+    return effort
 
 
 def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcript, journal_turn=None, prompt_state=None):
@@ -18666,7 +18694,7 @@ def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcr
         "profile": field("profile"),
         "source": field("source_label") or field("session_source") or field("source_tag"),
         "model": field("model") or None,
-        "reasoning_effort": _sessions_active_reasoning_effort(field("reasoning_effort")),
+        "reasoning_effort": _sessions_active_reasoning_effort(field("reasoning_effort"), field("profile")),
         "model_provider": field("model_provider"),
         "routed_model": _sessions_active_routed_model(field("gateway_routing")),
         "is_responding": bool(is_responding),
