@@ -4158,6 +4158,7 @@ from api.config import (
     write_reasoning_effort,
     normalize_reasoning_effort,
     effective_session_reasoning_effort,
+    VALID_REASONING_EFFORTS,
     create_stream_channel,
     publish_pre_admission_claim,
     retire_pre_admission_claim_if_owned,
@@ -18616,6 +18617,21 @@ def _sessions_active_journal_open_turns(now: float) -> dict:
     return out
 
 
+def _sessions_active_reasoning_effort(value):
+    """Overlay: persisted per-session reasoning level, exactly as stored.
+
+    Returns a VALID_REASONING_EFFORTS value or None. Empty string means
+    provider default and legacy rows never persisted effort; both project as
+    None so consumers never see a fabricated level. Profile-level fallback is
+    deliberately NOT resolved here — the display must show what the session
+    itself carries.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip().lower()
+    return raw if raw in VALID_REASONING_EFFORTS else None
+
+
 def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcript, journal_turn=None, prompt_state=None):
     """Project one session (live Session or index row) into an API entry."""
     is_dict = isinstance(source, dict)
@@ -18649,7 +18665,8 @@ def _sessions_active_row(source, *, live_run, active_stream_ids, include_transcr
         "workspace": field("workspace"),
         "profile": field("profile"),
         "source": field("source_label") or field("session_source") or field("source_tag"),
-        "model": field("model"),
+        "model": field("model") or None,
+        "reasoning_effort": _sessions_active_reasoning_effort(field("reasoning_effort")),
         "model_provider": field("model_provider"),
         "routed_model": _sessions_active_routed_model(field("gateway_routing")),
         "is_responding": bool(is_responding),
