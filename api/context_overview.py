@@ -13,13 +13,17 @@ vanilla-JS WebUI, so this overlay re-hosts only its data plane:
     frozen system prompt and tools pin. Payload bodies (``categories``,
     ``context_files``) pass through UNMODIFIED: labels, counts and order are
     Gateway-owned and never re-derived here.
-*   Fallback path — when the session is not Gateway-resident (native webui
-    worker, Gateway down, method unsupported) the route projects the same
-    occupancy numbers the composer context ring already shows (the #1436 rule:
+*   Fallback path — when the RPC cannot answer (Gateway down, session not
+    Gateway-resident, method unsupported) OR answers with NO categories
+    (the Gateway agent is not resident and the session row has no frozen
+    system prompt to measure — the shape of every WebUI-relayed session row
+    on this host) the route projects the same occupancy numbers the composer
+    context ring already shows (the #1436 rule:
     ``post_compression_context_tokens_estimate`` wins over ``last_prompt_tokens``,
     NEVER cumulative input_tokens) from persisted per-session counters. That
-    projection carries NO categories — ``data_quality`` says so explicitly
-    instead of implying a breakdown that was never measured.
+    projection carries NO categories — ``data_quality`` says which case
+    produced the fallback instead of implying a breakdown that never measured
+    anything. Only native forks (``session_source == "fork"``) skip the RPC.
 
 Privacy boundary mirrors the plugin: metadata and token estimates only — no
 transcript, prompt body, attachment content, or tool output ever leaves this
@@ -44,28 +48,10 @@ _OCCUPANCY_SOURCES = {
     "local_estimate": "local estimate",
 }
 
-_EXTERNAL_SOURCES = frozenset({"cli", "tui", "desktop", "gui", "local", "acp",
-                               "telegram", "discord", "slack", "whatsapp", "signal",
-                               "matrix", "mattermost", "teams", "line", "feishu"})
-
-
 def _field(source, name):
     if isinstance(source, dict):
         return source.get(name)
     return getattr(source, name, None)
-
-
-def _looks_gateway_owned(source) -> bool:
-    """True when the Gateway owns this session's turns (external sources only).
-
-    Mirrors ``api.gateway_sessions.external_session`` for both live Session
-    objects and sidebar index dicts; a native fork is never Gateway-owned.
-    """
-    if _field(source, "session_source") == "fork":
-        return False
-    raw = str(_field(source, "raw_source") or _field(source, "source_tag")
-              or _field(source, "session_source") or "").strip().lower()
-    return raw in _EXTERNAL_SOURCES
 
 
 def _int(value):
@@ -247,9 +233,15 @@ def handle_session_context_breakdown(handler, parsed) -> bool:
         "source": _field(source, "source_label") or _field(source, "session_source") or _field(source, "source_tag"),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    gateway_status = "not_gateway"
+    gateway_status = "not_attempted"
     breakdown = None
-    if _looks_gateway_owned(source):
+    # WebUI-relayed chats run ON the Gateway under the browser's own session id
+    # even though their persisted ``raw_source`` is null (the source of the
+    # 2026-12-08 "no categories" report: an external-source-only gate skipped
+    # the RPC for exactly these sessions). So every non-fork session asks the
+    # Gateway first; only an actual answer (or its absence) decides the path.
+    is_fork = _field(source, "session_source") == "fork"
+    if not is_fork:
         try:
             home = profiles_api.get_hermes_home_for_profile(
                 _field(source, "profile") or active_profile)
@@ -261,15 +253,23 @@ def handle_session_context_breakdown(handler, parsed) -> bool:
                 breakdown = _from_gateway_payload(raw, sid)
                 if breakdown is None:
                     gateway_status = "malformed"
+                elif not breakdown["categories"]:
+                    # Agentless with no frozen prompt: an empty category list is
+                    # a MEASUREMENT gap, not zero occupancy — the persisted ring
+                    # numbers are the honest floor, so degrade with a note.
+                    breakdown, gateway_status = None, "no_categories"
     if breakdown is None:
         breakdown = _from_persisted(source)
-        if gateway_status not in ("not_gateway", "ok"):
+        if gateway_status not in ("not_attempted", "ok"):
             label = {
                 "not_live": "not Gateway-resident",
                 "unsupported": "not supported by this Gateway",
                 "refused": "refused by the Gateway",
                 "unavailable": "unavailable",
                 "malformed": "answered with an unexpected payload",
+                "no_categories": "answered without category data (its agent is "
+                                 "not resident and this session has no frozen "
+                                 "system prompt to measure)",
             }.get(gateway_status, gateway_status)
             breakdown["data_quality"] = [
                 f"The Gateway context_breakdown RPC was {label}; showing persisted "

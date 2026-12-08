@@ -161,22 +161,43 @@ class ContextBreakdownApiTests(unittest.TestCase):
         self.assertTrue(self._call(h, session_id="foreign"))
         self.assertEqual(h.status, 404)
 
-    # ── native fallback ──────────────────────────────────────────────────
-    def test_native_session_projects_ring_rule_without_categories(self):
+    # ── gateway-first behaviour (2026-12-08) ─────────────────────────────
+    def test_webui_session_asks_gateway_and_gets_categories(self):
+        """WebUI-relayed chats (raw_source null) must NOT skip the RPC.
+
+        Regression for the owner report "nothing new is shown": the old
+        external-source-only gate treated these sessions as native and
+        returned only the ring numbers.
+        """
         from api.config import SESSIONS
 
         with self._lock:
             SESSIONS["web1"] = _session("web1", session_source="web")
-        # Any accidental Gateway connection attempt must be loud, not silent.
-        def _boom(home):
-            raise AssertionError("native session must not open a Gateway socket")
-
-        self._gw.connect_local = _boom
+        fake = _FakeGateway(lambda method, params: _GATEWAY_PAYLOAD)
+        fake.install(self._gw)
         h = _FakeHandler()
         self.assertTrue(self._call(h, session_id="web1"))
         self.assertEqual(h.status, 200)
         body = h.payload()
-        self.assertEqual(body["gateway_status"], "not_gateway")
+        self.assertEqual(body["gateway_status"], "ok")
+        self.assertEqual(body["data_origin"], "gateway_rpc")
+        self.assertEqual(body["categories"], _GATEWAY_PAYLOAD["categories"])
+
+    def test_gateway_unavailable_degrades_to_ring_rule(self):
+        from api.config import SESSIONS
+
+        with self._lock:
+            SESSIONS["web2"] = _session("web2", session_source="web")
+
+        def _boom(home):
+            raise ConnectionError("no gateway socket in this environment")
+
+        self._gw.connect_local = _boom
+        h = _FakeHandler()
+        self.assertTrue(self._call(h, session_id="web2"))
+        self.assertEqual(h.status, 200)
+        body = h.payload()
+        self.assertEqual(body["gateway_status"], "unavailable")
         self.assertEqual(body["data_origin"], "webui_persisted")
         occ = body["occupancy"]
         # #1436: the estimate wins over last_prompt_tokens; the 500k cumulative
@@ -186,7 +207,39 @@ class ContextBreakdownApiTests(unittest.TestCase):
         self.assertEqual(occ["source"], "post_compression_context_tokens_estimate")
         self.assertEqual(occ["free"], 131072 - 4000)
         self.assertEqual(body["categories"], [])
-        self.assertTrue(any("Category estimates" in note for note in body["data_quality"]))
+        self.assertTrue(any("RPC was unavailable" in note for note in body["data_quality"]))
+
+    def test_gateway_answer_without_categories_degrades_with_note(self):
+        """Agentless + no frozen prompt = empty categories is a measurement gap."""
+        from api.config import SESSIONS
+
+        with self._lock:
+            SESSIONS["web3"] = _session("web3", session_source="web")
+        empty = dict(_GATEWAY_PAYLOAD, categories=[], estimated_total=0)
+        fake = _FakeGateway(lambda method, params: empty)
+        fake.install(self._gw)
+        h = _FakeHandler()
+        self.assertTrue(self._call(h, session_id="web3"))
+        body = h.payload()
+        self.assertEqual(body["gateway_status"], "no_categories")
+        self.assertEqual(body["data_origin"], "webui_persisted")
+        self.assertTrue(any("without category data" in note for note in body["data_quality"]))
+
+    def test_fork_never_opens_gateway_socket(self):
+        from api.config import SESSIONS
+
+        with self._lock:
+            SESSIONS["fk"] = _session("fk", session_source="fork")
+
+        def _boom(home):
+            raise AssertionError("native fork must not open a Gateway socket")
+
+        self._gw.connect_local = _boom
+        h = _FakeHandler()
+        self.assertTrue(self._call(h, session_id="fk"))
+        body = h.payload()
+        self.assertEqual(body["gateway_status"], "not_attempted")
+        self.assertEqual(body["data_origin"], "webui_persisted")
 
     # ── gateway path ─────────────────────────────────────────────────────
     def test_gateway_session_uses_rpc_and_passes_bodies_through(self):
