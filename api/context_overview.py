@@ -153,8 +153,8 @@ def _from_gateway_payload(payload, sid):
         "context_files": payload.get("context_files") if isinstance(payload.get("context_files"), list) else [],
         "model": str(payload.get("model") or "") or None,
         "data_quality": [
-            "Category estimates are the Gateway's snapshot for this conversation; "
-            "a running turn updates them when the next model call completes.",
+            "Categories are the Gateway snapshot for this conversation; a "
+            "running turn updates them at the next model call.",
         ],
     }
 
@@ -271,9 +271,9 @@ def handle_session_context_breakdown(handler, parsed) -> bool:
                         if fallback_occ.get("used") or fallback_occ.get("max"):
                             breakdown["occupancy"] = fallback_occ
                             breakdown["data_quality"] = [
-                                "The Gateway breakdown reported no occupancy "
-                                "window for this session; the used/max numbers "
-                                "come from the persisted composer-ring counters."
+                                "Occupancy from the composer-ring counters "
+                                "(the Gateway reports no occupancy window for "
+                                "this model)."
                             ] + list(breakdown["data_quality"])
     if breakdown is None:
         breakdown = _from_persisted(source)
