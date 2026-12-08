@@ -258,6 +258,23 @@ def handle_session_context_breakdown(handler, parsed) -> bool:
                     # a MEASUREMENT gap, not zero occupancy — the persisted ring
                     # numbers are the honest floor, so degrade with a note.
                     breakdown, gateway_status = None, "no_categories"
+                else:
+                    occ = breakdown["occupancy"]
+                    if not occ.get("used") or not occ.get("max"):
+                        # Categories without an occupancy window happen on the
+                        # live-agent path (the compressor reports no
+                        # context_length for some local models). The ring's
+                        # persisted counters ARE the owner-visible occupancy;
+                        # borrowing them keeps the popover consistent with the
+                        # ring while data_quality names the merged source.
+                        fallback_occ = _from_persisted(source)["occupancy"]
+                        if fallback_occ.get("used") or fallback_occ.get("max"):
+                            breakdown["occupancy"] = fallback_occ
+                            breakdown["data_quality"] = [
+                                "The Gateway breakdown reported no occupancy "
+                                "window for this session; the used/max numbers "
+                                "come from the persisted composer-ring counters."
+                            ] + list(breakdown["data_quality"])
     if breakdown is None:
         breakdown = _from_persisted(source)
         if gateway_status not in ("not_attempted", "ok"):

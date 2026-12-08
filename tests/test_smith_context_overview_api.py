@@ -225,6 +225,28 @@ class ContextBreakdownApiTests(unittest.TestCase):
         self.assertEqual(body["data_origin"], "webui_persisted")
         self.assertTrue(any("without category data" in note for note in body["data_quality"]))
 
+    def test_gateway_categories_without_window_merge_ring_occupancy(self):
+        """Live-agent path with context_max=0 must still show the ring numbers."""
+        from api.config import SESSIONS
+
+        with self._lock:
+            SESSIONS["web4"] = _session("web4", session_source="web")
+        nowindow = dict(_GATEWAY_PAYLOAD, context_used=0, context_max=0,
+                        context_percent=0)
+        fake = _FakeGateway(lambda method, params: nowindow)
+        fake.install(self._gw)
+        h = _FakeHandler()
+        self.assertTrue(self._call(h, session_id="web4"))
+        body = h.payload()
+        self.assertEqual(body["gateway_status"], "ok")
+        self.assertEqual(body["data_origin"], "gateway_rpc")
+        # Categories survive from the Gateway; occupancy comes from the ring.
+        self.assertEqual(body["categories"], _GATEWAY_PAYLOAD["categories"])
+        self.assertEqual(body["occupancy"]["used"], 4000)
+        self.assertEqual(body["occupancy"]["max"], 131072)
+        self.assertTrue(any("no occupancy window" in note
+                            for note in body["data_quality"]))
+
     def test_fork_never_opens_gateway_socket(self):
         from api.config import SESSIONS
 
