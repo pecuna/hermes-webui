@@ -1,7 +1,7 @@
 // Smith overlay: session Context overview popover (port of the Hermes Desktop
 // plugin hermes-context-overview). Adds a "Context" chip next to the composer
 // context ring; the popover shows the Gateway's context_breakdown snapshot:
-// occupancy + provenance, a 10x10 occupancy grid, category estimates and the
+// occupancy + provenance, a full-width 25x4 occupancy grid, category estimates and the
 // context-file manifest. Data comes only from GET /api/session/context_breakdown
 // (this WebUI owns the data plane); nothing is sent anywhere else.
 (function () {
