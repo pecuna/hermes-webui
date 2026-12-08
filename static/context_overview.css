@@ -25,6 +25,7 @@
 .ctx-ov-grid{display:grid;grid-template-columns:repeat(25,1fr);grid-auto-rows:9px;gap:2px;margin:4px 0 10px;}
 .ctx-ov-cell{border-radius:1.5px;background:rgba(127,127,127,.14);border:1px solid var(--border-subtle,transparent);}
 .ctx-ov-cell.on{background:var(--accent);border-color:transparent;}
+.ctx-ov-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:baseline;}
 
 .ctx-ov-section{margin-top:9px;padding-top:8px;border-top:1px solid var(--border2);}
 .ctx-ov-title{font-size:11px;font-weight:600;color:var(--text);margin-bottom:4px;cursor:default;}

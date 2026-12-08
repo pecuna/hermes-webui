@@ -113,6 +113,39 @@
     return 'Provenance: ' + label + (occ.estimated ? ' · estimated' : '');
   }
 
+  // Category palette: grid cells and legend dots share it, so the bar reads as
+  // the same composition the Estimated composition list describes.
+  var CAT_PALETTE = ['#7aa2f7', '#9ece6a', '#e0af68', '#bb9af7', '#f7768e',
+                     '#7dcfff', '#db9b6f', '#4dbf9b', '#c77dff', '#89d17a'];
+  function catColor(i) { return CAT_PALETTE[i % CAT_PALETTE.length]; }
+
+  function catLabel(c) {
+    if (!c || typeof c !== 'object') return 'category';
+    return String(c.label !== undefined && c.label !== null ? c.label
+      : (c.id !== undefined && c.id !== null ? c.id : 'category'));
+  }
+
+  // Cumulative category fractions over the window: the Gateway's categories are
+  // its estimate of what fills the window, so the cell at window position p is
+  // tinted with the category whose token range covers p.
+  function categorySpans(data) {
+    var max = num((data.occupancy || {}).max);
+    var cats = (Array.isArray(data.categories) ? data.categories : []).filter(function (c) {
+      // Keep zero-token categories (span start==end, never matched) so cell
+      // colors stay index-aligned with the legend dots.
+      return c && typeof c === 'object' && num(c.tokens) !== null && num(c.tokens) >= 0;
+    });
+    if (!max || !cats.length) return null;
+    var spans = [], acc = 0;
+    for (var i = 0; i < cats.length; i++) {
+      var start = acc / max;
+      acc += num(cats[i].tokens);
+      spans.push({ start: start, end: Math.min(1, acc / max), label: catLabel(cats[i]), color: catColor(i) });
+      if (acc >= max) break;
+    }
+    return spans;
+  }
+
   function grid(data) {
     var occ = data.occupancy || {};
     var box = el('div', 'ctx-ov-grid');
@@ -121,8 +154,20 @@
     var percent = used !== null && max ? (used / max) * 100 : null;
     var filled = percent === null ? 0 : Math.max(0, Math.min(100, Math.round(percent)));
     box.setAttribute('aria-label', 'Context occupancy grid: ' + filled + ' of 100 blocks used');
+    var spans = categorySpans(data);
     for (var i = 0; i < 100; i++) {
-      box.appendChild(el('span', 'ctx-ov-cell' + (i < filled ? ' on' : '')));
+      var cell = el('span', 'ctx-ov-cell' + (i < filled ? ' on' : ''));
+      if (i < filled && spans) {
+        var p = (i + 0.5) / 100;
+        for (var s = 0; s < spans.length; s++) {
+          if (p >= spans[s].start && p < spans[s].end) {
+            cell.style.backgroundColor = spans[s].color;
+            cell.title = spans[s].label;
+            break;
+          }
+        }
+      }
+      box.appendChild(cell);
     }
     return box;
   }
@@ -133,12 +178,14 @@
     var max = num((data.occupancy || {}).max);
     var sec = el('div', 'ctx-ov-section');
     sec.appendChild(el('div', 'ctx-ov-title', 'Estimated composition'));
-    cats.forEach(function (c) {
+    cats.forEach(function (c, idx) {
       if (!c || typeof c !== 'object') return;
       var row = el('div', 'ctx-ov-row');
-      var label = (c.label !== undefined && c.label !== null) ? c.label
-        : (c.id !== undefined && c.id !== null ? c.id : 'category');
-      row.appendChild(el('span', 'ctx-ov-row-label', String(label)));
+      var labelWrap = el('span', 'ctx-ov-row-label');
+      labelWrap.appendChild(el('span', 'ctx-ov-dot', ''));
+      labelWrap.firstChild.style.backgroundColor = catColor(idx);
+      labelWrap.appendChild(document.createTextNode(catLabel(c)));
+      row.appendChild(labelWrap);
       var tokens = num(c.tokens);
       var tail = fmt(tokens) + ' tok';
       if (tokens !== null && max) tail += ' · ' + Math.round((tokens / max) * 100) + '%';
