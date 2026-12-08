@@ -19709,6 +19709,12 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/sessions/active":
         return _handle_sessions_active_api(handler, parsed)
 
+    # Smith overlay: read-only context overview (api/context_overview.py).
+    if parsed.path == "/api/session/context_breakdown":
+        from api.context_overview import handle_session_context_breakdown
+
+        return handle_session_context_breakdown(handler, parsed)
+
     if parsed.path == "/api/projects":
         # ── Profile scoping (#1614) ────────────────────────────────────────
         # Default: filter to the active profile. ?all_profiles=1 returns the
