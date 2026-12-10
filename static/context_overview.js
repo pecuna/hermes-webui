@@ -60,7 +60,7 @@
       btn.setAttribute('aria-haspopup', 'dialog');
       btn.setAttribute('aria-expanded', 'false');
       btn.title = 'Context overview (gateway breakdown)';
-      btn.appendChild(el('span', 'ctx-overview-chip-label', 'Context'));
+      btn.appendChild(el('span', 'ctx-overview-chip-label', 'CTX'));
       btn.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); toggle(); });
       chipWrap.appendChild(btn);
       host.insertBefore(chipWrap, wrap || host.firstChild);
