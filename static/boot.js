@@ -2741,9 +2741,13 @@ $('btnNewChat').onclick=async()=>{
 };
 $('btnDownload').onclick=()=>{
   if(!S.session)return;
-  const blob=new Blob([transcript()],{type:'text/markdown'});
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-  a.download=`hermes-${S.session.session_id}.md`;a.click();URL.revokeObjectURL(a.href);
+  // Full stored transcript (incl. compaction-folded history) rendered by the
+  // server-side session-export plugin; the old browser-side blob export only
+  // captured the live window.
+  const sid=S.session.session_id;
+  const url=_buildSessionExportFullUrl(sid,'md');
+  const a=document.createElement('a');a.href=url;
+  a.download=`hermes-${sid}-full.md`;a.click();
 };
 function _buildSessionExportUrl(sessionId,params){
   const url=new URL('api/session/export',document.baseURI||location.href);
@@ -2751,6 +2755,12 @@ function _buildSessionExportUrl(sessionId,params){
   Object.entries(params||{}).forEach(([key,value])=>{
     if(value!==undefined&&value!==null)url.searchParams.set(key,String(value));
   });
+  return url.href;
+}
+function _buildSessionExportFullUrl(sessionId,format){
+  const url=new URL('api/session/export_full',document.baseURI||location.href);
+  url.searchParams.set('session_id',String(sessionId||''));
+  url.searchParams.set('format',String(format||'md'));
   return url.href;
 }
 $('btnExportJSON').onclick=()=>{
@@ -2812,6 +2822,12 @@ function exportSessionHTML(session){
   a.download=`hermes-${sid}.html`;a.click();
 }
 $('btnExportHTML').onclick=()=>exportSessionHTML();
+$('btnExportPDF').onclick=()=>{
+  if(!S.session)return;
+  const url=_buildSessionExportFullUrl(S.session.session_id,'pdf');
+  const a=document.createElement('a');a.href=url;
+  a.download=`hermes-${S.session.session_id}-full.pdf`;a.click();
+};
 $('btnImportJSON').onclick=()=>$('importFileInput').click();
 $('importFileInput').onchange=async(e)=>{
   const file=e.target.files[0];

@@ -19745,6 +19745,9 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/session/export":
         return _handle_session_export(handler, parsed)
 
+    if parsed.path == "/api/session/export_full":
+        return _handle_session_export_full(handler, parsed)
+
     if parsed.path == "/api/workspaces":
         from api.profiles import get_active_profile_name
         active_profile = get_active_profile_name()
@@ -25136,6 +25139,94 @@ def _handle_session_export(handler, parsed):
     handler.send_header("Content-Type", content_type)
     handler.send_header(
         "Content-Disposition", f'attachment; filename="hermes-{sid}.{ext}"'
+    )
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(payload)
+    return True
+
+
+_FULL_EXPORTER_CACHE: dict[str, object] = {}
+
+_EXPORT_FULL_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _load_full_session_exporter():
+    """Load the standalone exporter module shipped by the session-export plugin.
+
+    The plugin lives in the Hermes home (``HERMES_HOME/plugins/session-export``)
+    and is stdlib-only, so it is imported by file path without touching the
+    agent's plugin machinery. Returns ``None`` when the plugin is not installed.
+    """
+    import importlib.util
+    import os as _os
+    from pathlib import Path as _Path
+    home = _os.environ.get("HERMES_HOME") or _os.path.expanduser("~/.hermes")
+    path = _Path(home) / "plugins" / "session-export" / "exporter.py"
+    key = str(path)
+    cached = _FULL_EXPORTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("hermes_session_export_exporter", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _FULL_EXPORTER_CACHE[key] = module
+    return module
+
+
+def _handle_session_export_full(handler, parsed):
+    """Stream the COMPLETE stored transcript via the session-export plugin.
+
+    Unlike ``/api/session/export`` — a live-window snapshot built in the
+    browser/session store — this renders every message row from the session
+    database, including history folded away by context compaction. Private
+    reasoning is never included. ``format`` is ``md`` or ``pdf``; PDF renders
+    through headless Chromium and may take tens of seconds on long sessions.
+    """
+    import tempfile
+    from pathlib import Path as _Path
+    qs = parse_qs(parsed.query)
+    sid = qs.get("session_id", [""])[0].strip()
+    if not sid or not _EXPORT_FULL_SID_RE.fullmatch(sid):
+        return bad(handler, "session_id is required")
+    fmt = qs.get("format", ["md"])[0].lower()
+    if fmt not in ("md", "pdf"):
+        return bad(handler, "format must be md or pdf")
+    try:
+        s = get_session(sid)
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    active_profile = get_active_profile_name()
+    if not _profiles_match(getattr(s, "profile", None), active_profile):
+        return bad(handler, "Session not found", 404)
+    exporter = _load_full_session_exporter()
+    if exporter is None:
+        return bad(
+            handler,
+            "session-export plugin is not installed (HERMES_HOME/plugins/session-export)",
+            501,
+        )
+    with tempfile.TemporaryDirectory(prefix="hermes-export-") as tmp:
+        try:
+            result = exporter.export_session(session_id=sid, fmt=fmt, output_dir=tmp)
+        except Exception as exc:
+            return bad(handler, f"full export failed: {exc}", 502)
+        entry = next(
+            (f for f in (result or {}).get("files", []) if f.get("kind") == fmt), None
+        )
+        if not entry or not _Path(entry.get("path", "")).is_file():
+            return bad(handler, "full export produced no artifact", 502)
+        payload = _Path(entry["path"]).read_bytes()
+    content_type = "text/markdown; charset=utf-8" if fmt == "md" else "application/pdf"
+    handler.send_response(200)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header(
+        "Content-Disposition", f'attachment; filename="hermes-{sid}-full.{fmt}"'
     )
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store")
