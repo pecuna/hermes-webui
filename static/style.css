@@ -3295,7 +3295,12 @@
   .composer-footer.cf-icons .saved-prompts-popup{display:none!important;}
   .composer-footer.cf-icons .composer-divider{display:none;}
 
-  .composer-footer.cf-burger .composer-left{gap:8px;}
+  /* Burger mode already hides the model/reasoning/toolset anchors, so only
+     a few icon-sized buttons remain visible — apply the same tightened
+     inter-button gutters the ≤340px rule uses, matching the Android app's
+     density instead of padding the short row out to 8/10px gaps. */
+  .composer-footer.cf-burger .composer-left{gap:2px;}
+  .composer-footer.cf-burger{gap:4px;}
   .composer-footer.cf-burger .composer-workspace-group{box-sizing:border-box;flex:0 0 44px;width:44px;min-width:44px;max-width:44px;min-height:44px;overflow:hidden;border:none;background:transparent;border-radius:8px;}
   .composer-footer.cf-burger .composer-workspace-files-btn{box-sizing:border-box;width:44px;min-width:44px;max-width:44px;padding:0;border-radius:8px;}
   .composer-footer.cf-burger .composer-workspace-chip{display:none!important;}
