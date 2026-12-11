@@ -1416,6 +1416,13 @@ def test_server():
     # hundreds of opaque failures from a single root cause.
     import tempfile as _tempfile
     _server_log = pathlib.Path(_tempfile.gettempdir()) / f"hermes-webui-test-server-{TEST_PORT}.log"
+    # hermes_bootstrap's boot hook (export_scratch_tmp_env) can re-point the pytest
+    # process's tempdir to <HERMES_HOME>/cache/scratch — i.e. inside TEST_STATE_DIR —
+    # after tempfile has cached it; this fixture's setup rmtree then leaves the cached
+    # path dangling and every server-backed test errors at this open(). Re-anchor the
+    # log's parent (always inside the test state dir or the guard-checked temp root)
+    # before booting; the server re-creates its own scratch at boot regardless.
+    _server_log.parent.mkdir(parents=True, exist_ok=True)
 
     # Boot the server, retrying once if it dies early or fails to bind. Boot
     # failures here are most often transient (a port not yet released by a prior
