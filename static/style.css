@@ -1540,6 +1540,7 @@
   .app-titlebar-export[hidden]{display:none!important;}
   .app-titlebar-export-btn{display:inline-flex;align-items:center;padding:1px 7px;font-size:10px;font-weight:600;line-height:16px;color:var(--muted);background:none;border:1px solid var(--border);border-radius:6px;cursor:pointer;-webkit-app-region:no-drag;transition:background-color .15s,color .15s,border-color .15s;}
   .app-titlebar-export-btn:hover{background:var(--hover-bg);color:var(--text);}
+  .app-titlebar-export-btn.active{color:var(--accent,#2f6fdd);border-color:var(--accent,#2f6fdd);font-weight:700;}
   .app-titlebar-left{display:flex;align-items:center;gap:4px;}
   .app-titlebar-inner{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;justify-content:center;}
   /* Profile switcher — optional, opt-in via settings; sits in the titlebar left flex group */

@@ -2763,11 +2763,20 @@ function _buildSessionExportFullUrl(sessionId,format){
   url.searchParams.set('format',String(format||'md'));
   return url.href;
 }
+let _titlebarExportScope='chat';
 function _titlebarFullExport(format){
   if(!S.session)return;
   const sid=S.session.session_id;
-  const a=document.createElement('a');a.href=_buildSessionExportFullUrl(sid,format);
-  a.download='hermes-'+sid+'-full.'+format;a.click();
+  let u=_buildSessionExportFullUrl(sid,format);
+  u+=(u.indexOf('?')>=0?'&':'?')+'scope='+encodeURIComponent(_titlebarExportScope);
+  const a=document.createElement('a');a.href=u;
+  a.download='hermes-'+sid+'-'+_titlebarExportScope+'.'+format;a.click();
+}
+$('btnTitlebarExportScope').onclick=()=>{
+  const b=$('btnTitlebarExportScope');if(!b)return;
+  _titlebarExportScope=_titlebarExportScope==='full'?'chat':'full';
+  b.textContent=_titlebarExportScope==='full'?'Full':'Chat';
+  b.classList.toggle('active',_titlebarExportScope==='chat');
 }
 $('btnTitlebarExportMD').onclick=()=>_titlebarFullExport('md');
 $('btnTitlebarExportPDF').onclick=()=>_titlebarFullExport('pdf');

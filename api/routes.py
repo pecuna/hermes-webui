@@ -25197,6 +25197,9 @@ def _handle_session_export_full(handler, parsed):
     fmt = qs.get("format", ["md"])[0].lower()
     if fmt not in ("md", "pdf"):
         return bad(handler, "format must be md or pdf")
+    scope = qs.get("scope", ["full"])[0].lower()
+    if scope not in ("full", "chat"):
+        return bad(handler, "scope must be full or chat")
     try:
         s = get_session(sid)
     except KeyError:
@@ -25213,7 +25216,9 @@ def _handle_session_export_full(handler, parsed):
         )
     with tempfile.TemporaryDirectory(prefix="hermes-export-") as tmp:
         try:
-            result = exporter.export_session(session_id=sid, fmt=fmt, output_dir=tmp)
+            result = exporter.export_session(
+                session_id=sid, fmt=fmt, output_dir=tmp, scope=scope
+            )
         except Exception as exc:
             return bad(handler, f"full export failed: {exc}", 502)
         entry = next(
@@ -25222,11 +25227,12 @@ def _handle_session_export_full(handler, parsed):
         if not entry or not _Path(entry.get("path", "")).is_file():
             return bad(handler, "full export produced no artifact", 502)
         payload = _Path(entry["path"]).read_bytes()
+    tag = "chat" if scope == "chat" else "full"
     content_type = "text/markdown; charset=utf-8" if fmt == "md" else "application/pdf"
     handler.send_response(200)
     handler.send_header("Content-Type", content_type)
     handler.send_header(
-        "Content-Disposition", f'attachment; filename="hermes-{sid}-full.{fmt}"'
+        "Content-Disposition", f'attachment; filename="hermes-{sid}-{tag}.{fmt}"'
     )
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store")

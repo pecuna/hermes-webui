@@ -71,7 +71,7 @@
     };
   }
 })()</script>
-<link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__">
+<link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__&r=chat1">
 <link rel="stylesheet" href="static/context_overview.css?v=__WEBUI_VERSION__">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" integrity="sha384-LJcOxlx9IMbNXDqJ2axpfEQKkAYbFjJfhXexLfiRJhjDU81mzgkiQq8rkV0j6dVh" crossorigin="anonymous">
   <!-- KaTeX math rendering CSS (loaded eagerly from vendored assets to prevent font CSP noise) -->
@@ -138,7 +138,7 @@
     </span>
     <span class="app-titlebar-title" id="appTitlebarTitle">Hermes</span>
     <span class="app-titlebar-sub" id="appTitlebarSub" hidden></span>
-    <span class="app-titlebar-export" id="btnTitlebarExport" hidden><button type="button" class="app-titlebar-export-btn" id="btnTitlebarExportMD" title="Download full transcript" data-i18n-title="download_transcript">MD</button><button type="button" class="app-titlebar-export-btn" id="btnTitlebarExportPDF" title="Download full transcript as PDF" data-i18n-title="export_session_pdf_tooltip">PDF</button></span>
+    <span class="app-titlebar-export" id="btnTitlebarExport" hidden><button type="button" class="app-titlebar-export-btn active" id="btnTitlebarExportScope" title="Export scope: chat (prompts + responses) / full transcript (incl. tool calls)">Chat</button><button type="button" class="app-titlebar-export-btn" id="btnTitlebarExportMD" title="Download full transcript" data-i18n-title="download_transcript">MD</button><button type="button" class="app-titlebar-export-btn" id="btnTitlebarExportPDF" title="Download full transcript as PDF" data-i18n-title="export_session_pdf_tooltip">PDF</button></span>
   </div>
   <div class="app-titlebar-spacer" aria-hidden="true"></div>
   <button class="app-titlebar-new-chat" id="btnTitlebarNewChat" onclick="$('btnNewChat') && $('btnNewChat').click()" type="button" aria-label="New conversation" data-i18n-title="new_conversation" data-i18n-aria-label="new_conversation" title="New conversation">
@@ -1874,7 +1874,7 @@
 <script src="static/panels.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/context_overview.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/onboarding.js?v=__WEBUI_VERSION__" defer></script>
-<script src="static/boot.js?v=__WEBUI_VERSION__" defer></script>
+<script src="static/boot.js?v=__WEBUI_VERSION__&r=chat1" defer></script>
 <script src="static/outline.js?v=__WEBUI_VERSION__" defer></script>
 
 <!-- Kanban: create/rename board modal — used for both flows. -->
