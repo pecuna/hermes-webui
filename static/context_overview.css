@@ -3,7 +3,10 @@
    reads as part of the footer: same surface, border, radius and shadow. All
    tokens are theme variables, so light/dark and skins come for free. */
 .ctx-overview-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}
-.ctx-overview-chip{height:24px;padding:0 9px;border:1px solid var(--border2);border-radius:999px;background:none;color:var(--muted);font-size:10.5px;font-weight:600;line-height:1;letter-spacing:.02em;cursor:pointer;display:inline-flex;align-items:center;transition:color .15s,border-color .15s,transform .15s;}
+/* min-width pins the footprint so footer fit measurements see a constant
+   width at every stage (full labels / icons / burger); a chip that resized
+   between stages would re-trigger the overflow it was hiding from. */
+.ctx-overview-chip{height:24px;min-width:34px;padding:0 9px;justify-content:center;border:1px solid var(--border2);border-radius:999px;background:none;color:var(--muted);font-size:10.5px;font-weight:600;line-height:1;letter-spacing:.02em;cursor:pointer;display:inline-flex;align-items:center;transition:color .15s,border-color .15s,transform .15s;}
 .ctx-overview-chip:hover{color:var(--text);border-color:var(--accent);transform:translateY(-1px);}
 .ctx-overview-chip[aria-expanded="true"]{color:var(--accent-text);border-color:var(--accent);}
 

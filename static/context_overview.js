@@ -37,11 +37,16 @@
     try { return !!(typeof S !== 'undefined' && S && S.busy); } catch (_) { return false; }
   }
 
-  // Same settings switch that hides the context ring; mobile burger too.
+  // Same settings switch that hides the context ring, plus an active session.
+  // The footer stage classes (cf-icons/cf-burger) deliberately do NOT gate the
+  // chip here: the chip sits inside .composer-left, so the fit pass already
+  // measures a footer that includes it. Hiding it again on the class flipped
+  // by that same measurement made the row fit, un-hid it, and re-overflowed —
+  // a chip that flickers one tick behind every stage transition on phones.
+  // Stage classes changing chip *layout* would also oscillate; the stylesheet
+  // keeps the chip footprint constant instead.
   function chipAllowed() {
     if (window._composerControlVisibility && window._composerControlVisibility.hide_composer_context) return false;
-    var footer = document.querySelector('.composer-footer.cf-burger');
-    if (footer) return false;
     return !!currentSid();
   }
 
