@@ -10,7 +10,10 @@
   var PANEL_ID = 'ctxOverviewPanel';
   var CHIP_ID = 'ctxOverviewChip';
   var REFRESH_MS = 60000;
-  var TICK_MS = 1200;
+  // Cheap allow/visibility poll (a few DOM reads). 1200ms made the chip's
+  // first appearance lag up to a full tick behind session activation after
+  // page load; 300ms keeps it inside the page's own loading window.
+  var TICK_MS = 300;
 
   var state = { open: false, sid: null, timer: null, prevBusy: false, inflight: false, lastError: '' };
 
