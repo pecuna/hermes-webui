@@ -2763,6 +2763,14 @@ function _buildSessionExportFullUrl(sessionId,format){
   url.searchParams.set('format',String(format||'md'));
   return url.href;
 }
+function _titlebarFullExport(format){
+  if(!S.session)return;
+  const sid=S.session.session_id;
+  const a=document.createElement('a');a.href=_buildSessionExportFullUrl(sid,format);
+  a.download='hermes-'+sid+'-full.'+format;a.click();
+}
+$('btnTitlebarExportMD').onclick=()=>_titlebarFullExport('md');
+$('btnTitlebarExportPDF').onclick=()=>_titlebarFullExport('pdf');
 $('btnExportJSON').onclick=()=>{
   if(!S.session)return;
   const url=_buildSessionExportUrl(S.session.session_id);

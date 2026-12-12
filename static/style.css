@@ -1536,6 +1536,10 @@
   body{background:var(--bg);color:var(--text);height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;}
   .layout{display:flex;width:100%;flex:1 1 auto;min-height:0;}
   .app-titlebar{display:flex;align-items:center;justify-content:center;height:38px;flex-shrink:0;background:var(--sidebar);border-bottom:1px solid var(--border);padding:0 12px;padding-top:var(--app-titlebar-safe-top);padding-left:max(12px,env(safe-area-inset-left,0));padding-right:max(12px,env(safe-area-inset-right,0));box-sizing:content-box;font-size:12px;color:var(--muted);user-select:none;-webkit-app-region:drag;position:relative;z-index:20;}
+  .app-titlebar-export{display:inline-flex;gap:4px;margin-left:8px;-webkit-app-region:no-drag;}
+  .app-titlebar-export[hidden]{display:none!important;}
+  .app-titlebar-export-btn{display:inline-flex;align-items:center;padding:1px 7px;font-size:10px;font-weight:600;line-height:16px;color:var(--muted);background:none;border:1px solid var(--border);border-radius:6px;cursor:pointer;-webkit-app-region:no-drag;transition:background-color .15s,color .15s,border-color .15s;}
+  .app-titlebar-export-btn:hover{background:var(--hover-bg);color:var(--text);}
   .app-titlebar-left{display:flex;align-items:center;gap:4px;}
   .app-titlebar-inner{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;justify-content:center;}
   /* Profile switcher — optional, opt-in via settings; sits in the titlebar left flex group */

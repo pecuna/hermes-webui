@@ -78,7 +78,9 @@ function syncAppTitlebar() {
   if (_renamingAppTitlebar) return;
 
   titleEl.textContent = mainText;
-  if (panel !== 'chat') {
+
+  const _titlebarExportWrap = document.getElementById('btnTitlebarExport');
+  if (_titlebarExportWrap) _titlebarExportWrap.hidden = !(panel === 'chat' && typeof S !== 'undefined' && S && S.session);  if (panel !== 'chat') {
     const bot = typeof assistantDisplayName === 'function' ? assistantDisplayName() : '';
     document.title = bot ? mainText + ' \u2014 ' + bot : mainText;
   }
